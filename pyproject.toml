@@ -39,6 +39,7 @@ dev = [
 
 [project.scripts]
 log-ai = "log_ai.cli:main"
+log-ai-gold-review = "log_ai.gold_review:main"
 log-ai-privacy-check = "log_ai.privacy:main"
 
 [tool.setuptools.packages.find]
