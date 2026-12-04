@@ -1,0 +1,422 @@
+"""Encoder SLM fine-tuning pipeline with token-exact field-aware input budgeting.
+
+Key design points:
+- Re-formats each Parquet row using the target model's exact HuggingFace fast tokenizer
+  so PATH, QUERY, and UA stay within independent per-field token budgets (<= 256 total).
+- Uses dampened inverse-frequency class weights so rare high-severity classes
+  (`injection_sqli_xss`, `auth_bruteforce_abuse`) receive strong training signal.
+- Calibrates non-benign and immediate-alert probability thresholds on `val.parquet`
+  and evaluates separated suites via `evaluate.py`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, Dataset
+from transformers import (
+    AutoModelForSequenceClassification,
+    AutoTokenizer,
+    get_linear_schedule_with_warmup,
+)
+
+from log_ai import ATTACK_CLASSES
+from log_ai.evaluate import evaluate_separated_suites, format_evaluation_markdown
+from log_ai.features import FieldBudget, TokenizerLike, WindowFeatures, format_model_input
+from log_ai.parser import ParsedAccessRecord
+from log_ai.train_baseline import (
+    ThresholdConfig,
+    calibrate_thresholds,
+    predict_with_thresholds,
+)
+
+
+@dataclass(frozen=True)
+class SLMTrainConfig:
+    data_dir: Path
+    output_dir: Path
+    model_name: str = "sentence-transformers/all-MiniLM-L6-v2"
+    max_length: int = 256
+    batch_size: int = 32
+    eval_batch_size: int = 64
+    epochs: int = 3
+    learning_rate: float = 3e-5
+    weight_decay: float = 0.01
+    warmup_ratio: float = 0.1
+    max_train_samples: int | None = 50_000
+    seed: int = 42
+    device: str = "auto"
+    n_bootstrap: int = 200
+
+
+def select_device(preferred: str = "auto") -> torch.device:
+    if preferred != "auto":
+        return torch.device(preferred)
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def row_to_model_text(
+    row: dict[str, Any],
+    *,
+    budget: FieldBudget,
+    fast_tokenizer: TokenizerLike | None,
+) -> str:
+    """Re-format a dataset row with exact per-field token budgeting when raw columns exist."""
+    if "path" not in row or "method" not in row:
+        return str(row["text"])
+
+    rec = ParsedAccessRecord(
+        ip="-",
+        remote_user="-",
+        timestamp=None,
+        raw_timestamp="",
+        method=str(row["method"]),
+        raw_target=str(row["path"]),
+        path=str(row["path"]),
+        query=str(row.get("query", "") or ""),
+        proto=str(row.get("proto", "") or ""),
+        status=int(row.get("status", 0)),
+        bytes_sent=int(row.get("bytes_sent", 0)),
+        referrer="-",
+        referrer_type=str(row.get("referrer_type", "none") or "none"),
+        user_agent=str(row.get("user_agent", "-") or "-"),
+        raw_request="",
+        parse_error=bool(row.get("parse_error", False)),
+        is_malformed_request=False,
+        line_truncated=bool(row.get("line_truncated", False)),
+    )
+    win = WindowFeatures(
+        reqs=int(row.get("win_reqs", 1)),
+        err_rate=float(row.get("win_err_rate", 0.0)),
+        auth_err=int(row.get("win_auth_err", 0)),
+        uniq_paths=int(row.get("win_uniq_paths", 1)),
+    )
+    return format_model_input(rec, win, budget=budget, tokenizer=fast_tokenizer)
+
+
+def format_dataframe_texts(
+    df: pd.DataFrame,
+    *,
+    budget: FieldBudget,
+    fast_tokenizer: TokenizerLike | None,
+) -> list[str]:
+    """Format all rows in a DataFrame using token-exact per-field budgets."""
+    records = df.to_dict(orient="records")
+    return [
+        row_to_model_text(r, budget=budget, fast_tokenizer=fast_tokenizer)
+        for r in records
+    ]
+
+
+def stratified_cap_train_df(
+    df: pd.DataFrame,
+    *,
+    max_samples: int | None,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Cap large majority classes while keeping 100% of rare classes and synthetic rows."""
+    if max_samples is None or len(df) <= max_samples:
+        return df.reset_index(drop=True)
+
+    keep_all_labels = {"injection_sqli_xss", "auth_bruteforce_abuse", "open_proxy_ssrf", "path_traversal_rce"}
+    is_syn = (df["source"] == "synthetic_train") if "source" in df.columns else pd.Series(False, index=df.index)
+    must_keep_mask = is_syn | df["label"].isin(keep_all_labels)
+    must_keep = df[must_keep_mask]
+    rest = df[~must_keep_mask]
+
+    remaining = max(0, max_samples - len(must_keep))
+    if remaining == 0 or rest.empty:
+        return must_keep.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+
+    # Sample proportionally across remaining majority classes
+    parts = [must_keep]
+    counts = rest["label"].value_counts()
+    total_rest = int(counts.sum())
+    for lbl, cnt in counts.items():
+        quota = max(1, int(remaining * (cnt / total_rest)))
+        sub = rest[rest["label"] == lbl]
+        parts.append(sub.sample(n=min(quota, len(sub)), random_state=seed))
+
+    combined = pd.concat(parts, ignore_index=True)
+    return combined.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+
+
+def compute_class_weights(
+    label_ids: list[int],
+    num_classes: int,
+    *,
+    power: float = 0.5,
+    min_weight: float = 0.5,
+    max_weight: float = 8.0,
+) -> torch.Tensor:
+    """Compute dampened inverse-frequency class weights."""
+    counts = np.bincount(label_ids, minlength=num_classes).astype(np.float64)
+    total = float(max(1, len(label_ids)))
+    weights = np.ones(num_classes, dtype=np.float32)
+    for idx in range(num_classes):
+        if counts[idx] > 0:
+            raw = (total / (num_classes * counts[idx])) ** power
+            weights[idx] = float(np.clip(raw, min_weight, max_weight))
+        else:
+            weights[idx] = 1.0
+    return torch.tensor(weights, dtype=torch.float32)
+
+
+class _TextClassificationDataset(Dataset[dict[str, torch.Tensor]]):
+    def __init__(
+        self,
+        texts: list[str],
+        labels: list[int] | None,
+        tokenizer: Any,
+        max_length: int,
+    ) -> None:
+        self.encodings = tokenizer(
+            texts,
+            truncation=True,
+            max_length=max_length,
+            padding="max_length",
+            return_tensors="pt",
+        )
+        self.labels = labels
+
+    def __len__(self) -> int:
+        return int(self.encodings["input_ids"].shape[0])
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        item = {
+            "input_ids": self.encodings["input_ids"][idx],
+            "attention_mask": self.encodings["attention_mask"][idx],
+        }
+        if "token_type_ids" in self.encodings:
+            item["token_type_ids"] = self.encodings["token_type_ids"][idx]
+        if self.labels is not None:
+            item["labels"] = torch.tensor(self.labels[idx], dtype=torch.long)
+        return item
+
+
+@torch.no_grad()
+def predict_proba_pytorch(
+    model: nn.Module,
+    texts: list[str],
+    tokenizer: Any,
+    *,
+    max_length: int,
+    batch_size: int,
+    device: torch.device,
+) -> np.ndarray:
+    """Run batched softmax probability inference with a PyTorch HF sequence classifier."""
+    model.eval()
+    ds = _TextClassificationDataset(texts, None, tokenizer, max_length=max_length)
+    loader = DataLoader(ds, batch_size=batch_size, shuffle=False)
+    chunks: list[np.ndarray] = []
+    for batch in loader:
+        inputs = {k: v.to(device) for k, v in batch.items()}
+        logits = model(**inputs).logits
+        probs = torch.softmax(logits, dim=-1).cpu().numpy()
+        chunks.append(probs)
+    if not chunks:
+        return np.empty((0, len(ATTACK_CLASSES)), dtype=np.float32)
+    return np.concatenate(chunks, axis=0)
+
+
+def train_slm_model(
+    config: SLMTrainConfig,
+    *,
+    model: nn.Module | None = None,
+    tokenizer: Any | None = None,
+) -> dict[str, Any]:
+    """Fine-tune an encoder SLM, calibrate thresholds on val, save HF checkpoint, and evaluate."""
+    torch.manual_seed(config.seed)
+    np.random.seed(config.seed)
+    device = select_device(config.device)
+
+    label2id = {lbl: idx for idx, lbl in enumerate(ATTACK_CLASSES)}
+    id2label = {idx: lbl for idx, lbl in enumerate(ATTACK_CLASSES)}
+
+    tok = tokenizer if tokenizer is not None else AutoTokenizer.from_pretrained(config.model_name)
+    fast_tok: TokenizerLike | None = getattr(tok, "backend_tokenizer", None)
+    budget = FieldBudget()
+
+    mdl = (
+        model
+        if model is not None
+        else AutoModelForSequenceClassification.from_pretrained(
+            config.model_name,
+            num_labels=len(ATTACK_CLASSES),
+            id2label=id2label,
+            label2id=label2id,
+            ignore_mismatched_sizes=True,
+        )
+    )
+    mdl.to(device)
+
+    train_df_full = pd.read_parquet(config.data_dir / "train.parquet")
+    train_df = stratified_cap_train_df(
+        train_df_full, max_samples=config.max_train_samples, seed=config.seed
+    )
+    val_df = pd.read_parquet(config.data_dir / "val.parquet")
+
+    train_texts = format_dataframe_texts(train_df, budget=budget, fast_tokenizer=fast_tok)
+    train_labels = [label2id[str(lbl)] for lbl in train_df["label"].tolist()]
+    val_texts = format_dataframe_texts(val_df, budget=budget, fast_tokenizer=fast_tok)
+
+    train_ds = _TextClassificationDataset(
+        train_texts, train_labels, tok, max_length=config.max_length
+    )
+    train_loader = DataLoader(train_ds, batch_size=config.batch_size, shuffle=True)
+
+    class_weights = compute_class_weights(train_labels, len(ATTACK_CLASSES)).to(device)
+    loss_fn = nn.CrossEntropyLoss(weight=class_weights)
+
+    optimizer = torch.optim.AdamW(
+        mdl.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay
+    )
+    total_steps = max(1, len(train_loader) * config.epochs)
+    warmup_steps = math.ceil(total_steps * config.warmup_ratio)
+    scheduler = get_linear_schedule_with_warmup(
+        optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_steps
+    )
+
+    history: list[dict[str, float]] = []
+    for epoch in range(1, config.epochs + 1):
+        mdl.train()
+        running_loss = 0.0
+        steps = 0
+        for batch in train_loader:
+            labels_t = batch.pop("labels").to(device)
+            inputs = {k: v.to(device) for k, v in batch.items()}
+            optimizer.zero_grad(set_to_none=True)
+            logits = mdl(**inputs).logits
+            loss = loss_fn(logits, labels_t)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(mdl.parameters(), max_norm=1.0)
+            optimizer.step()
+            scheduler.step()
+            running_loss += float(loss.item())
+            steps += 1
+        avg_loss = running_loss / max(1, steps)
+        history.append({"epoch": float(epoch), "train_loss": round(avg_loss, 4)})
+
+    # Calibrate probability thresholds on validation split
+    val_probs = predict_proba_pytorch(
+        mdl,
+        val_texts,
+        tok,
+        max_length=config.max_length,
+        batch_size=config.eval_batch_size,
+        device=device,
+    )
+    thresholds: ThresholdConfig = calibrate_thresholds(
+        val_probs, val_df["label"].to_numpy(dtype=object), list(ATTACK_CLASSES)
+    )
+
+    def _predict_df(df: pd.DataFrame) -> np.ndarray:
+        texts = format_dataframe_texts(df, budget=budget, fast_tokenizer=fast_tok)
+        probs = predict_proba_pytorch(
+            mdl,
+            texts,
+            tok,
+            max_length=config.max_length,
+            batch_size=config.eval_batch_size,
+            device=device,
+        )
+        return predict_with_thresholds(probs, list(ATTACK_CLASSES), thresholds)
+
+    real_gold_arg = None
+    gold_path = config.data_dir / "real_gold_test.parquet"
+    if gold_path.is_file():
+        gold_df = pd.read_parquet(gold_path)
+        real_gold_arg = (gold_df, _predict_df(gold_df))
+
+    real_silver_arg = None
+    silver_path = config.data_dir / "real_silver_test.parquet"
+    if silver_path.is_file():
+        silver_df = pd.read_parquet(silver_path)
+        real_silver_arg = (silver_df, _predict_df(silver_df))
+
+    syn_arg = None
+    syn_path = config.data_dir / "synthetic_robustness_test.parquet"
+    if syn_path.is_file():
+        syn_df = pd.read_parquet(syn_path)
+        syn_arg = (syn_df, _predict_df(syn_df))
+
+    report = evaluate_separated_suites(
+        model_name=f"slm-pytorch:{config.model_name}",
+        real_gold=real_gold_arg,
+        real_silver=real_silver_arg,
+        synthetic_robustness=syn_arg,
+        n_bootstrap=config.n_bootstrap,
+    )
+    report["training"] = {
+        "device": str(device),
+        "train_rows_used": len(train_df),
+        "epochs": config.epochs,
+        "history": history,
+    }
+    report["thresholds"] = asdict(thresholds)
+
+    # Save HF checkpoint + metadata for ONNX export
+    ckpt_dir = config.output_dir / "hf_checkpoint"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    mdl.save_pretrained(ckpt_dir)
+    tok.save_pretrained(ckpt_dir)
+
+    metadata = {
+        "base_model": config.model_name,
+        "label_names": list(ATTACK_CLASSES),
+        "max_length": config.max_length,
+        "field_budget": asdict(budget),
+        "thresholds": asdict(thresholds),
+    }
+    (config.output_dir / "metadata.json").write_text(
+        json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
+    )
+    (config.output_dir / "eval_report.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+    (config.output_dir / "eval_report.md").write_text(
+        format_evaluation_markdown(report), encoding="utf-8"
+    )
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Fine-tune encoder SLM for Nginx attack detection.")
+    parser.add_argument("--data-dir", type=Path, default=Path("data"))
+    parser.add_argument("--output-dir", type=Path, default=Path("models/slm"))
+    parser.add_argument("--model-name", type=str, default="sentence-transformers/all-MiniLM-L6-v2")
+    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--max-train-samples", type=int, default=50_000)
+    parser.add_argument("--device", type=str, default="auto")
+    args = parser.parse_args(argv)
+
+    cfg = SLMTrainConfig(
+        data_dir=args.data_dir,
+        output_dir=args.output_dir,
+        model_name=args.model_name,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        max_train_samples=args.max_train_samples,
+        device=args.device,
+    )
+    report = train_slm_model(cfg)
+    print(format_evaluation_markdown(report))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
