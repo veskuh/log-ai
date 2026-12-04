@@ -1,0 +1,40 @@
+# Example runtime configuration for inference-vps.
+# Copy to config.yaml (gitignored) and fill in your real host details.
+
+pull:
+  ssh_host: "web-host.example.com"
+  ssh_user: "logread"
+  ssh_port: 22
+  ssh_key_path: "/opt/hermes/data/log-ai/ssh/web_logread"
+  remote_log_dir: "/var/log/nginx/"
+  local_cache_dir: "/opt/hermes/data/log-ai/logs_cache"
+  files:
+    - "access.log"
+    - "access.log.1"
+
+model:
+  bundle_dir: "/opt/hermes/data/log-ai/models/current"
+  onnx_threads: 2
+  batch_size: 16
+  max_lines_per_run: 5000
+  checkpoint_every: 500
+
+state:
+  db_path: "/opt/hermes/data/log-ai/state.db"
+  window_seconds: 60
+  alert_cooldown_seconds: 1800
+
+site_profile_path: "/opt/hermes/data/log-ai/site_profile.yaml"
+
+reporting:
+  reports_dir: "/opt/hermes/data/workspace/log-ai/reports"
+  immediate_classes:
+    - "path_traversal_rce"
+    - "injection_sqli_xss"
+    - "auth_bruteforce_abuse"
+  escalate_on_statuses:
+    - 200
+    - 500
+  max_path_display_chars: 160
+  max_ua_display_chars: 120
+  max_ref_display_chars: 120

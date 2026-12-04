@@ -1,0 +1,58 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Raw and processed logs & datasets (private)
+nginx/
+data/
+*.log
+*.log.*
+*.xz
+*.gz
+*.parquet
+*.jsonl
+*.csv
+
+# Trained model weights & checkpoints (private)
+models/
+*.onnx
+*.onnx.data
+*.pt
+*.pth
+*.bin
+*.safetensors
+
+# Runtime state, reports & secrets (private)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.env
+.env.*
+*.pem
+*.key
+id_ed25519*
+id_rsa*
+logs_cache/
+reports/
+
+# Site-specific configs & local privacy denylist (commit only *.example.yaml)
+config.yaml
+site_profile.yaml
+deploy/config.yaml
+deploy/site_profile.yaml
+.privacy-denylist
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

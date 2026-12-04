@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "log-ai"
+version = "0.1.0"
+description = "Lightweight INT8 ONNX small language model for Nginx attack detection and alerting"
+readme = "README.md"
+requires-python = ">=3.11"
+# Minimal runtime dependencies for inference-vps (no PyTorch/Transformers bloat)
+dependencies = [
+    "numpy>=1.26",
+    "onnxruntime>=1.19",
+    "pyyaml>=6.0",
+    "tokenizers>=0.20",
+]
+
+[project.optional-dependencies]
+train = [
+    "accelerate>=1.0",
+    "datasets>=3.0",
+    "lightgbm>=4.5",
+    "onnx>=1.17",
+    "onnxscript>=0.1",
+    "protobuf>=4.25",
+    "pyarrow>=17.0",
+    "scikit-learn>=1.5",
+    "scipy>=1.14",
+    "sentencepiece>=0.2",
+    "torch>=2.5",
+    "transformers>=4.46",
+]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.7",
+]
+
+[project.scripts]
+log-ai = "log_ai.cli:main"
+log-ai-privacy-check = "log_ai.privacy:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

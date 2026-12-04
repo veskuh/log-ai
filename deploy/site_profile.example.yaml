@@ -1,0 +1,53 @@
+# Example site-specific profile for benign route normalization and weak supervision.
+# Copy to site_profile.yaml (gitignored) and customize for your web-host.
+
+site_domains:
+  - "example.com"
+  - "www.example.com"
+
+# Legitimate URL prefixes hosted on web-host (used for benign allowlists / hard negatives)
+benign_prefixes:
+  static_site:
+    - "/"
+    - "/blog/"
+    - "/tags/"
+    - "/about/"
+    - "/css/"
+    - "/images/"
+    - "/index.xml"
+    - "/sitemap.xml"
+    - "/robots.txt"
+    - "/favicon.ico"
+    - "/.well-known/acme-challenge/"
+  rss_api:
+    - "/rss/v1/"
+    - "/rss/reader/api/"
+  webdav:
+    - "/webdav/"
+
+# Legitimate non-GET HTTP methods per prefix
+allowed_methods_by_prefix:
+  "/rss/":
+    - "GET"
+    - "HEAD"
+    - "POST"
+    - "PUT"
+    - "DELETE"
+  "/webdav/":
+    - "GET"
+    - "HEAD"
+    - "OPTIONS"
+    - "PROPFIND"
+    - "PUT"
+    - "DELETE"
+    - "MKCOL"
+    - "MOVE"
+    - "COPY"
+    - "LOCK"
+    - "UNLOCK"
+
+# Auth-protected prefixes where 401/403 bursts indicate auth_bruteforce_abuse
+auth_prefixes:
+  - "/rss/"
+  - "/webdav/"
+  - "/login"
