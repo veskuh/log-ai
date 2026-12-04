@@ -28,7 +28,7 @@ def test_scan_text_detects_leaks_and_ignores_safe_placeholders() -> None:
     fake_rfc1918 = _ip(192, 168, 1, 42)
     sample = "\n".join(
         [
-            "safe: example.com 192.0.2.55 Chrome/145.0.0.0",
+            "safe: example.com 192.0.2.55 Chrome/145.0.0.0 public/home/js",
             f"bad_path: {fake_home}",
             f"bad_ip: {fake_rfc1918}",
             "bad_term: secret-host.internal",

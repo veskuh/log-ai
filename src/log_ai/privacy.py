@@ -17,7 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 HOME_PATH_RE = re.compile(
-    r"(?:(?:/Users/|/home/)[A-Za-z0-9][A-Za-z0-9._-]*|C:\\Users\\[A-Za-z0-9][A-Za-z0-9._-]*)"
+    r"(?:(?<![A-Za-z0-9_.-])(?:/Users/|/home/)[A-Za-z0-9][A-Za-z0-9._-]*|"
+    r"C:\\Users\\[A-Za-z0-9][A-Za-z0-9._-]*)"
 )
 # Match standalone IPv4 candidates not preceded by version prefixes like Chrome/ or v
 IPV4_RE = re.compile(
