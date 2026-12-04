@@ -13,7 +13,11 @@ pull:
     - "access.log.1"
 
 model:
+  # Supported backends: "onnx" (default INT8 ONNX SLM) or "tfidf" (classical baseline fallback)
+  backend: "onnx"
   bundle_dir: "/opt/hermes/data/log-ai/models/current"
+  # Used only when backend == "tfidf":
+  # baseline_path: "/opt/hermes/data/log-ai/models/baseline/baseline.joblib"
   onnx_threads: 2
   batch_size: 16
   max_lines_per_run: 5000

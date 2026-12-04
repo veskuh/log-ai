@@ -263,6 +263,9 @@ log-ai/
    * Run full end-to-end replay against recent local Nginx log files, inspecting rendered Telegram alerts and daily Markdown digests.
    * Add unit tests (using RFC 5737 IPs and `example.com`) covering padded malicious values beyond every field/line truncation boundary (path, query, UA, and >16 KiB lines), invalid UTF-8/binary probes, prompt-injection & Markdown-spoofing payloads, sensitive query redaction, logrotate inode changes, alert cooldowns, and `200`/`500` severity escalation.
 5. **Phase 4 — Deployment (`web-host` + `inference-vps`)**
+   * **Hard Pre-Phase 4 Release Gate (Mandatory Before Enabling Live Telegram Alerts):**
+     1. Complete 100% manual review of `data/gold_audit_candidates.jsonl` → `data/real_gold_test.parquet`.
+     2. Resolve the `0.0463` Immediate-Alert FPR observed on the frozen Phase 3 development ONNX bundle (rebalance padded benign-vs-attack training ratios and/or benchmark a case-sensitive encoder backbone), verifying Immediate-Alert FPR near `0%` and Benign FPR `< 0.2%` on the Real-Traffic Gold Test Set — or temporarily select `model.backend: "tfidf"` (`0.00%` Immediate-Alert FPR baseline) via config swap until the rebalanced ONNX model clears the gate.
    * Prepare generic Ansible reference tasks for `web-host` (read-only `logread` SSH user + `ForceCommand`) and `inference-vps` (deploy CLI + INT8 ONNX bundle + local `config.yaml` / `site_profile.yaml` to `/opt/hermes/data/log-ai/`).
    * Configure Hermes scheduled cron skill to run `log-ai run` every 10–15 minutes and `log-ai digest` daily.
    * Verify live RAM headroom on `inference-vps` and Syncthing delivery of daily reports to `dev-workstation`.
