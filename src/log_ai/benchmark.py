@@ -16,7 +16,6 @@ from log_ai.evaluate import evaluate_separated_suites, format_evaluation_markdow
 from log_ai.features import RollingWindowTracker, format_model_input
 from log_ai.infer import OnnxLogClassifier
 from log_ai.parser import MAX_LINE_BYTES, parse_access_line
-from log_ai.train_slm import format_dataframe_texts
 
 
 def _peak_rss_mb() -> float:
@@ -93,6 +92,8 @@ def evaluate_onnx_bundle(
     n_bootstrap: int = 200,
 ) -> dict[str, Any]:
     """Run separated suite evaluation + runtime gates on an exported INT8 ONNX bundle."""
+    from log_ai.train_slm import format_dataframe_texts
+
     clf = OnnxLogClassifier(bundle_dir, onnx_threads=onnx_threads)
 
     def _predict_df(df: pd.DataFrame) -> list[str]:
