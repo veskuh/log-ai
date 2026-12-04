@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -225,7 +225,10 @@ def train_and_evaluate_baseline(
     }
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    joblib.dump({"pipeline": pipe, "classes": classes, "thresholds": thresholds}, output_dir / "baseline.joblib")
+    joblib.dump(
+        {"pipeline": pipe, "classes": classes, "thresholds": asdict(thresholds)},
+        output_dir / "baseline.joblib",
+    )
     (output_dir / "eval_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (output_dir / "eval_report.md").write_text(format_evaluation_markdown(report), encoding="utf-8")
     return report

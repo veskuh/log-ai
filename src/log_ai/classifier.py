@@ -11,6 +11,7 @@ from typing import Protocol
 
 import numpy as np
 
+from log_ai import IMMEDIATE_ALERT_CLASSES
 from log_ai.config import ModelConfig
 from log_ai.features import FieldBudget, WindowFeatures, format_model_input
 from log_ai.infer import OnnxLogClassifier, Prediction
@@ -44,8 +45,27 @@ class TfidfLogClassifier:
         payload = joblib.load(path)
         self.pipeline = payload["pipeline"]
         self.classes: list[str] = [str(c) for c in payload["classes"]]
-        self.thresholds = payload["thresholds"]
+        raw_thr = payload["thresholds"]
+        if isinstance(raw_thr, dict):
+            self.attack_threshold = float(raw_thr.get("attack_threshold", 0.50))
+            self.immediate_threshold = float(raw_thr.get("immediate_threshold", 0.65))
+            self.per_class_thresholds = {
+                str(k): float(v) for k, v in (raw_thr.get("per_class_thresholds") or {}).items()
+            }
+        else:
+            self.attack_threshold = float(raw_thr.attack_threshold)
+            self.immediate_threshold = float(raw_thr.immediate_threshold)
+            self.per_class_thresholds = {
+                str(k): float(v) for k, v in (raw_thr.per_class_thresholds or {}).items()
+            }
         self.budget = FieldBudget()
+
+    def _threshold_for(self, label: str) -> float:
+        if label in self.per_class_thresholds:
+            return self.per_class_thresholds[label]
+        if label in IMMEDIATE_ALERT_CLASSES:
+            return self.immediate_threshold
+        return self.attack_threshold
 
     @property
     def backend_name(self) -> str:
@@ -81,7 +101,7 @@ class TfidfLogClassifier:
                 if raw_lbl == "benign":
                     final_lbl = "benign"
                     final_conf = raw_conf
-                elif raw_conf >= self.thresholds.threshold_for(raw_lbl):
+                elif raw_conf >= self._threshold_for(raw_lbl):
                     final_lbl = raw_lbl
                     final_conf = raw_conf
                 else:
