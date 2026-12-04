@@ -69,12 +69,17 @@ def calibrate_thresholds(
     *,
     target_benign_fpr: float = 0.002,
     target_immediate_fpr: float = 0.0005,
+    min_attack_threshold: float = 0.55,
+    min_immediate_threshold: float = 0.75,
 ) -> ThresholdConfig:
     """Pick the lowest per-class probability thresholds meeting benign FPR budgets on val."""
     yt = np.asarray(val_true, dtype=object)
     benign_mask = yt == "benign"
     if not benign_mask.any():
-        return ThresholdConfig()
+        return ThresholdConfig(
+            attack_threshold=min_attack_threshold,
+            immediate_threshold=min_immediate_threshold,
+        )
 
     class_list = [str(c) for c in classes]
     top_idx = np.argmax(val_probs, axis=1)
@@ -97,18 +102,22 @@ def calibrate_thresholds(
 
     per_class: dict[str, float] = {}
     for cls in non_benign:
-        cls_cap = imm_cap_each if cls in IMMEDIATE_ALERT_CLASSES else digest_cap_each
+        is_imm = cls in IMMEDIATE_ALERT_CLASSES
+        cls_cap = imm_cap_each if is_imm else digest_cap_each
+        floor_thr = min_immediate_threshold if is_imm else min_attack_threshold
         cls_mask = b_top_lbl == cls
         chosen = 0.95
         for thr in grid:
+            if thr < floor_thr:
+                continue
             fp_cls = int((cls_mask & (b_top_prob >= thr)).sum())
             if (fp_cls / n_benign) <= cls_cap:
                 chosen = thr
                 break
         per_class[cls] = chosen
 
-    digest_vals = [per_class[c] for c in digest_classes] or [0.50]
-    imm_vals = [per_class[c] for c in imm_classes] or [0.65]
+    digest_vals = [per_class[c] for c in digest_classes] or [min_attack_threshold]
+    imm_vals = [per_class[c] for c in imm_classes] or [min_immediate_threshold]
     return ThresholdConfig(
         attack_threshold=round(float(np.median(digest_vals)), 2),
         immediate_threshold=round(float(np.median(imm_vals)), 2),

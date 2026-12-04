@@ -39,9 +39,9 @@ def test_calibrate_thresholds_sets_independent_per_class_thresholds() -> None:
     )
     y_true = ["benign"] * 20
     cfg = calibrate_thresholds(probs, y_true, classes, target_benign_fpr=0.01, target_immediate_fpr=0.005)
-    # recon_scanner needs >= 0.85 to suppress its benign FP, while injection_sqli_xss stays low (0.35)!
+    # recon_scanner needs >= 0.85 to suppress its benign FP, while injection_sqli_xss respects floor 0.75
     assert cfg.per_class_thresholds["recon_scanner"] >= 0.85
-    assert cfg.per_class_thresholds["injection_sqli_xss"] == 0.35
+    assert cfg.per_class_thresholds["injection_sqli_xss"] == 0.75
 
 
 def test_train_and_evaluate_baseline_end_to_end_on_tiny_data(tmp_path: Path) -> None:
