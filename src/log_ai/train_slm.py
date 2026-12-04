@@ -175,36 +175,39 @@ def compute_class_weights(
     return torch.tensor(weights, dtype=torch.float32)
 
 
-class _TextClassificationDataset(Dataset[dict[str, torch.Tensor]]):
-    def __init__(
-        self,
-        texts: list[str],
-        labels: list[int] | None,
-        tokenizer: Any,
-        max_length: int,
-    ) -> None:
-        self.encodings = tokenizer(
-            texts,
-            truncation=True,
-            max_length=max_length,
-            padding="max_length",
-            return_tensors="pt",
-        )
+class _DynamicTextDataset(Dataset[tuple[str, int | None]]):
+    def __init__(self, texts: list[str], labels: list[int] | None) -> None:
+        self.texts = texts
         self.labels = labels
 
     def __len__(self) -> int:
-        return int(self.encodings["input_ids"].shape[0])
+        return len(self.texts)
 
-    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
-        item = {
-            "input_ids": self.encodings["input_ids"][idx],
-            "attention_mask": self.encodings["attention_mask"][idx],
+    def __getitem__(self, idx: int) -> tuple[str, int | None]:
+        return self.texts[idx], (self.labels[idx] if self.labels is not None else None)
+
+
+def _make_collate_fn(tokenizer: Any, max_length: int):
+    def _collate(batch: list[tuple[str, int | None]]) -> dict[str, torch.Tensor]:
+        texts = [item[0] for item in batch]
+        enc = tokenizer(
+            texts,
+            truncation=True,
+            max_length=max_length,
+            padding=True,
+            return_tensors="pt",
+        )
+        out: dict[str, torch.Tensor] = {
+            "input_ids": enc["input_ids"],
+            "attention_mask": enc["attention_mask"],
         }
-        if "token_type_ids" in self.encodings:
-            item["token_type_ids"] = self.encodings["token_type_ids"][idx]
-        if self.labels is not None:
-            item["labels"] = torch.tensor(self.labels[idx], dtype=torch.long)
-        return item
+        if "token_type_ids" in enc:
+            out["token_type_ids"] = enc["token_type_ids"]
+        if batch[0][1] is not None:
+            out["labels"] = torch.tensor([int(item[1]) for item in batch], dtype=torch.long)
+        return out
+
+    return _collate
 
 
 @torch.no_grad()
@@ -217,19 +220,33 @@ def predict_proba_pytorch(
     batch_size: int,
     device: torch.device,
 ) -> np.ndarray:
-    """Run batched softmax probability inference with a PyTorch HF sequence classifier."""
+    """Run length-sorted dynamic-padded batched inference with a PyTorch HF classifier."""
+    if not texts:
+        return np.empty((0, len(ATTACK_CLASSES)), dtype=np.float32)
+
     model.eval()
-    ds = _TextClassificationDataset(texts, None, tokenizer, max_length=max_length)
-    loader = DataLoader(ds, batch_size=batch_size, shuffle=False)
+    # Sort by length so each eval batch has minimal padding, then restore original order
+    order = np.argsort([len(t) for t in texts], kind="stable")
+    sorted_texts = [texts[int(i)] for i in order]
+
+    ds = _DynamicTextDataset(sorted_texts, None)
+    loader = DataLoader(
+        ds,
+        batch_size=batch_size,
+        shuffle=False,
+        collate_fn=_make_collate_fn(tokenizer, max_length),
+    )
     chunks: list[np.ndarray] = []
     for batch in loader:
         inputs = {k: v.to(device) for k, v in batch.items()}
         logits = model(**inputs).logits
         probs = torch.softmax(logits, dim=-1).cpu().numpy()
         chunks.append(probs)
-    if not chunks:
-        return np.empty((0, len(ATTACK_CLASSES)), dtype=np.float32)
-    return np.concatenate(chunks, axis=0)
+    sorted_probs = np.concatenate(chunks, axis=0)
+
+    restored = np.empty_like(sorted_probs)
+    restored[order] = sorted_probs
+    return restored
 
 
 def train_slm_model(
@@ -273,10 +290,13 @@ def train_slm_model(
     train_labels = [label2id[str(lbl)] for lbl in train_df["label"].tolist()]
     val_texts = format_dataframe_texts(val_df, budget=budget, fast_tokenizer=fast_tok)
 
-    train_ds = _TextClassificationDataset(
-        train_texts, train_labels, tok, max_length=config.max_length
+    train_ds = _DynamicTextDataset(train_texts, train_labels)
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=config.batch_size,
+        shuffle=True,
+        collate_fn=_make_collate_fn(tok, config.max_length),
     )
-    train_loader = DataLoader(train_ds, batch_size=config.batch_size, shuffle=True)
 
     class_weights = compute_class_weights(train_labels, len(ATTACK_CLASSES)).to(device)
     loss_fn = nn.CrossEntropyLoss(weight=class_weights)
@@ -288,6 +308,12 @@ def train_slm_model(
     warmup_steps = math.ceil(total_steps * config.warmup_ratio)
     scheduler = get_linear_schedule_with_warmup(
         optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_steps
+    )
+
+    print(
+        f"[train_slm] device={device} train_rows={len(train_df)} val_rows={len(val_df)} "
+        f"epochs={config.epochs} steps/epoch={len(train_loader)}",
+        flush=True,
     )
 
     history: list[dict[str, float]] = []
@@ -309,8 +335,10 @@ def train_slm_model(
             steps += 1
         avg_loss = running_loss / max(1, steps)
         history.append({"epoch": float(epoch), "train_loss": round(avg_loss, 4)})
+        print(f"[train_slm] epoch {epoch}/{config.epochs} train_loss={avg_loss:.4f}", flush=True)
 
     # Calibrate probability thresholds on validation split
+    print("[train_slm] calibrating thresholds on val split...", flush=True)
     val_probs = predict_proba_pytorch(
         mdl,
         val_texts,
