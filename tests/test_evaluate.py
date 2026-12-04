@@ -118,7 +118,18 @@ def test_evaluate_separated_suites_and_markdown_rendering() -> None:
         "real_traffic_silver",
         "synthetic_robustness",
     }
+    report["runtime_benchmark"] = {
+        "onnx_threads": 2,
+        "batch_size": 16,
+        "load_seconds": 0.06,
+        "latency_100_lines_seconds": 0.55,
+        "peak_rss_mb": 165.0,
+        "fuzz_passed": True,
+        "gates": {"rss_under_limit": True, "latency_100_under_limit": True, "fuzz_passed": True},
+    }
     md = format_evaluation_markdown(report)
     assert "Real-Traffic Gold Test Set" in md
     assert "Chronological Real-Traffic Silver Set" in md
     assert "Synthetic & Unseen-Family Robustness Suite" in md
+    assert "Runtime & Resource Gates" in md
+    assert "165.0 MB (PASS)" in md

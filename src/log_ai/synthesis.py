@@ -654,6 +654,45 @@ def generate_synthetic_requests(
     return examples
 
 
+_BENIGN_PAD_WORDS = (
+    "archive",
+    "article",
+    "notes",
+    "photos",
+    "guide",
+    "feed",
+    "reader",
+    "entry",
+    "section",
+    "topic",
+    "summary",
+    "changelog",
+    "release",
+    "docs",
+    "category",
+    "journal",
+    "gallery",
+    "reference",
+    "index",
+    "overview",
+)
+
+
+def _make_varied_benign_slug(rng: random.Random, target_chars: int = 960) -> str:
+    """Build a varied, realistic benign URL slug exceeding per-field truncation budgets."""
+    parts: list[str] = []
+    length = 0
+    step = 0
+    while length < target_chars:
+        word = rng.choice(_BENIGN_PAD_WORDS)
+        seg = f"{word}-{rng.randint(10, 999)}"
+        sep = "/" if (step % 4 == 3) else "-"
+        parts.append(seg + sep)
+        length += len(seg) + 1
+        step += 1
+    return "".join(parts).rstrip("-/")
+
+
 def generate_train_padded_examples(
     *,
     repeats: int = 20,
@@ -675,7 +714,7 @@ def generate_train_padded_examples(
     for idx in range(repeats):
         cur_epoch += 25.0
         ip = _random_doc_ip(rng)
-        pad_tok = f"seg{idx % 17}_" * 160  # ~960+ chars
+        pad_tok = _make_varied_benign_slug(rng, target_chars=960)
 
         # 1. Padded path + boolean SQLi query (train-only family)
         t1 = f"/blog/{pad_tok}?p={idx}'+OR+'1'='1"

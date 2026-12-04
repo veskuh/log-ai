@@ -48,11 +48,11 @@ class SLMTrainConfig:
     max_length: int = 256
     batch_size: int = 32
     eval_batch_size: int = 64
-    epochs: int = 3
+    epochs: int = 4
     learning_rate: float = 5e-5
     weight_decay: float = 0.01
     warmup_ratio: float = 0.1
-    max_train_samples: int | None = 50_000
+    max_train_samples: int | None = 30_000
     synthetic_upsample: int = 3
     seed: int = 42
     device: str = "auto"

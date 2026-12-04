@@ -35,6 +35,15 @@ def _softmax(logits: np.ndarray) -> np.ndarray:
     return exps / np.sum(exps, axis=-1, keepdims=True)
 
 
+def _resolve_pad_token(tokenizer: Tokenizer) -> tuple[int, str]:
+    """Detect backbone-appropriate pad token (`[PAD]` for BERT/MiniLM, `<pad>` for RoBERTa/DeBERTa)."""
+    for candidate in ("[PAD]", "<pad>", "<|pad|>"):
+        tok_id = tokenizer.token_to_id(candidate)
+        if tok_id is not None:
+            return int(tok_id), candidate
+    return 0, "[PAD]"
+
+
 class OnnxLogClassifier:
     """CPU-bounded INT8 ONNX Runtime sequence classifier with field-aware tokenization."""
 
@@ -77,10 +86,8 @@ class OnnxLogClassifier:
         tok_file = self.bundle_dir / str(self.metadata.get("tokenizer_filename", "tokenizer.json"))
         self.tokenizer = Tokenizer.from_file(str(tok_file))
         self.tokenizer.enable_truncation(max_length=self.max_length)
-        pad_id = self.tokenizer.token_to_id("[PAD]")
-        if pad_id is None:
-            pad_id = 0
-        self.tokenizer.enable_padding(pad_id=pad_id, pad_token="[PAD]")
+        pad_id, pad_token = _resolve_pad_token(self.tokenizer)
+        self.tokenizer.enable_padding(pad_id=pad_id, pad_token=pad_token)
 
         # Keep an unpadded copy for exact per-field token slicing in format_model_input
         self._slice_tokenizer = Tokenizer.from_file(str(tok_file))

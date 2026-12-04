@@ -431,4 +431,21 @@ def format_evaluation_markdown(report: dict[str, Any]) -> str:
             )
         lines.append("")
 
+    if "runtime_benchmark" in report:
+        rt = report["runtime_benchmark"]
+        gates = rt.get("gates", {})
+        lines.append("## 4. Runtime & Resource Gates")
+        lines.append(
+            f"- **CPU Threads:** {rt.get('onnx_threads')} | **Batch Size:** {rt.get('batch_size')} | "
+            f"**Load Time:** {rt.get('load_seconds')} s"
+        )
+        lines.append(
+            f"- **100-Line Latency:** {rt.get('latency_100_lines_seconds')} s "
+            f"({'PASS' if gates.get('latency_100_under_limit') else 'FAIL'}) | "
+            f"**Peak RSS:** {rt.get('peak_rss_mb')} MB "
+            f"({'PASS' if gates.get('rss_under_limit') else 'FAIL'}) | "
+            f"**Fuzz Stability:** {'PASS' if gates.get('fuzz_passed') else 'FAIL'}"
+        )
+        lines.append("")
+
     return "\n".join(lines)

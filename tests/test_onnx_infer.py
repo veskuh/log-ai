@@ -17,7 +17,7 @@ from transformers import BertConfig, BertForSequenceClassification, PreTrainedTo
 from log_ai import ATTACK_CLASSES
 from log_ai.export_onnx import export_to_int8_onnx
 from log_ai.features import WindowFeatures
-from log_ai.infer import OnnxLogClassifier
+from log_ai.infer import OnnxLogClassifier, _resolve_pad_token
 from log_ai.parser import parse_access_line
 
 
@@ -115,6 +115,14 @@ def test_export_int8_onnx_and_inference_parity(tmp_path: Path) -> None:
     probs = clf.predict_proba_texts([p.model_text for p in preds], batch_size=2)
     assert probs.shape == (3, len(ATTACK_CLASSES))
     assert np.allclose(probs.sum(axis=1), 1.0, atol=1e-4)
+
+
+def test_resolve_pad_token_supports_bert_and_roberta_styles() -> None:
+    bert_tok = Tokenizer(WordLevel(vocab={"[PAD]": 0, "[UNK]": 1}, unk_token="[UNK]"))
+    assert _resolve_pad_token(bert_tok) == (0, "[PAD]")
+
+    roberta_tok = Tokenizer(WordLevel(vocab={"<s>": 0, "<pad>": 1, "</s>": 2, "<unk>": 3}, unk_token="<unk>"))
+    assert _resolve_pad_token(roberta_tok) == (1, "<pad>")
 
 
 def test_infer_module_has_zero_torch_or_transformers_import() -> None:
