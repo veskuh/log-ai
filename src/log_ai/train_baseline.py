@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,14 @@ from log_ai.evaluate import evaluate_separated_suites, format_evaluation_markdow
 class ThresholdConfig:
     attack_threshold: float = 0.50
     immediate_threshold: float = 0.65
+    per_class_thresholds: dict[str, float] = field(default_factory=dict)
+
+    def threshold_for(self, label: str) -> float:
+        if label in self.per_class_thresholds:
+            return float(self.per_class_thresholds[label])
+        if label in IMMEDIATE_ALERT_CLASSES:
+            return self.immediate_threshold
+        return self.attack_threshold
 
 
 def predict_with_thresholds(
@@ -35,10 +43,10 @@ def predict_with_thresholds(
     classes: list[str] | np.ndarray,
     thresholds: ThresholdConfig,
 ) -> np.ndarray:
-    """Map class probabilities to predicted labels using calibrated thresholds.
+    """Map class probabilities to predicted labels using calibrated per-class thresholds.
 
-    If the top non-benign class does not exceed its threshold (higher bar for immediate
-    alert classes), the prediction falls back to `benign`.
+    If the top non-benign class does not exceed its threshold, the prediction falls back
+    to `benign`.
     """
     class_list = [str(c) for c in classes]
     top_idx = np.argmax(probs, axis=1)
@@ -47,13 +55,10 @@ def predict_with_thresholds(
 
     for i in range(len(probs)):
         lbl = class_list[int(top_idx[i])]
-        p = float(top_prob[i])
         if lbl == "benign":
             preds[i] = "benign"
-        elif lbl in IMMEDIATE_ALERT_CLASSES:
-            preds[i] = lbl if p >= thresholds.immediate_threshold else "benign"
         else:
-            preds[i] = lbl if p >= thresholds.attack_threshold else "benign"
+            preds[i] = lbl if float(top_prob[i]) >= thresholds.threshold_for(lbl) else "benign"
     return preds
 
 
@@ -65,7 +70,7 @@ def calibrate_thresholds(
     target_benign_fpr: float = 0.002,
     target_immediate_fpr: float = 0.0005,
 ) -> ThresholdConfig:
-    """Pick the lowest probability thresholds meeting benign FPR targets on validation data."""
+    """Pick the lowest per-class probability thresholds meeting benign FPR budgets on val."""
     yt = np.asarray(val_true, dtype=object)
     benign_mask = yt == "benign"
     if not benign_mask.any():
@@ -80,26 +85,35 @@ def calibrate_thresholds(
     b_top_lbl = top_lbl[benign_mask]
     n_benign = len(b_top_prob)
 
-    grid = [round(0.30 + 0.05 * k, 2) for k in range(14)]  # 0.30 .. 0.95
+    grid = [round(0.35 + 0.05 * k, 2) for k in range(13)]  # 0.35 .. 0.95
 
-    chosen_attack = 0.95
-    for thr in grid:
-        fp = int(((b_top_lbl != "benign") & (b_top_prob >= thr)).sum())
-        if (fp / n_benign) <= target_benign_fpr:
-            chosen_attack = thr
-            break
+    non_benign = [c for c in class_list if c != "benign"]
+    imm_classes = [c for c in non_benign if c in IMMEDIATE_ALERT_CLASSES]
+    digest_classes = [c for c in non_benign if c not in IMMEDIATE_ALERT_CLASSES]
 
-    chosen_imm = 0.95
-    is_imm = np.isin(b_top_lbl, list(IMMEDIATE_ALERT_CLASSES))
-    for thr in grid:
-        if thr < chosen_attack:
-            continue
-        fp_imm = int((is_imm & (b_top_prob >= thr)).sum())
-        if (fp_imm / n_benign) <= target_immediate_fpr:
-            chosen_imm = thr
-            break
+    imm_cap_each = target_immediate_fpr / max(1, len(imm_classes))
+    digest_budget = max(0.0, target_benign_fpr - target_immediate_fpr)
+    digest_cap_each = digest_budget / max(1, len(digest_classes))
 
-    return ThresholdConfig(attack_threshold=chosen_attack, immediate_threshold=chosen_imm)
+    per_class: dict[str, float] = {}
+    for cls in non_benign:
+        cls_cap = imm_cap_each if cls in IMMEDIATE_ALERT_CLASSES else digest_cap_each
+        cls_mask = b_top_lbl == cls
+        chosen = 0.95
+        for thr in grid:
+            fp_cls = int((cls_mask & (b_top_prob >= thr)).sum())
+            if (fp_cls / n_benign) <= cls_cap:
+                chosen = thr
+                break
+        per_class[cls] = chosen
+
+    digest_vals = [per_class[c] for c in digest_classes] or [0.50]
+    imm_vals = [per_class[c] for c in imm_classes] or [0.65]
+    return ThresholdConfig(
+        attack_threshold=round(float(np.median(digest_vals)), 2),
+        immediate_threshold=round(float(np.median(imm_vals)), 2),
+        per_class_thresholds=per_class,
+    )
 
 
 def build_baseline_pipeline(
@@ -198,6 +212,7 @@ def train_and_evaluate_baseline(
     report["thresholds"] = {
         "attack_threshold": thresholds.attack_threshold,
         "immediate_threshold": thresholds.immediate_threshold,
+        "per_class_thresholds": thresholds.per_class_thresholds,
     }
 
     output_dir.mkdir(parents=True, exist_ok=True)

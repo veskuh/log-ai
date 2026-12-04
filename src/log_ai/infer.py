@@ -69,6 +69,10 @@ class OnnxLogClassifier:
         thr = self.metadata.get("thresholds") or {}
         self.attack_threshold: float = float(thr.get("attack_threshold", 0.50))
         self.immediate_threshold: float = float(thr.get("immediate_threshold", 0.65))
+        raw_per_cls = thr.get("per_class_thresholds") or {}
+        self.per_class_thresholds: dict[str, float] = {
+            str(k): float(v) for k, v in raw_per_cls.items()
+        }
 
         tok_file = self.bundle_dir / str(self.metadata.get("tokenizer_filename", "tokenizer.json"))
         self.tokenizer = Tokenizer.from_file(str(tok_file))
@@ -123,8 +127,16 @@ class OnnxLogClassifier:
 
         return np.concatenate(all_probs, axis=0)
 
+    def _threshold_for(self, label: str) -> float:
+        if label in self.per_class_thresholds:
+            return self.per_class_thresholds[label]
+        if label in IMMEDIATE_ALERT_CLASSES:
+            return self.immediate_threshold
+        return self.attack_threshold
+
     def _apply_thresholds(self, probs: np.ndarray, texts: list[str]) -> list[Prediction]:
         top_idx = np.argmax(probs, axis=1)
+        benign_idx = self.label_names.index("benign")
         results: list[Prediction] = []
         for i in range(len(probs)):
             raw_lbl = self.label_names[int(top_idx[i])]
@@ -132,20 +144,12 @@ class OnnxLogClassifier:
             if raw_lbl == "benign":
                 final_lbl = "benign"
                 final_conf = raw_conf
-            elif raw_lbl in IMMEDIATE_ALERT_CLASSES:
-                if raw_conf >= self.immediate_threshold:
-                    final_lbl = raw_lbl
-                    final_conf = raw_conf
-                else:
-                    final_lbl = "benign"
-                    final_conf = float(probs[i, self.label_names.index("benign")])
+            elif raw_conf >= self._threshold_for(raw_lbl):
+                final_lbl = raw_lbl
+                final_conf = raw_conf
             else:
-                if raw_conf >= self.attack_threshold:
-                    final_lbl = raw_lbl
-                    final_conf = raw_conf
-                else:
-                    final_lbl = "benign"
-                    final_conf = float(probs[i, self.label_names.index("benign")])
+                final_lbl = "benign"
+                final_conf = float(probs[i, benign_idx])
             results.append(
                 Prediction(
                     label=final_lbl,

@@ -31,15 +31,17 @@ def test_predict_with_thresholds_enforces_higher_bar_for_immediate_classes() -> 
     assert list(preds) == ["recon_scanner", "benign", "benign", "path_traversal_rce"]
 
 
-def test_calibrate_thresholds_meets_benign_fpr_target() -> None:
+def test_calibrate_thresholds_sets_independent_per_class_thresholds() -> None:
     classes = ["benign", "recon_scanner", "injection_sqli_xss"]
-    # 10 benign rows: 9 clearly benign, 1 borderline recon_scanner at 0.60
+    # 20 benign rows: 19 clearly benign, 1 borderline recon_scanner at 0.80, 0 sqli FPs
     probs = np.array(
-        [[0.95, 0.03, 0.02]] * 9 + [[0.35, 0.60, 0.05]]
+        [[0.95, 0.03, 0.02]] * 19 + [[0.18, 0.80, 0.02]]
     )
-    y_true = ["benign"] * 10
-    cfg = calibrate_thresholds(probs, y_true, classes, target_benign_fpr=0.05)
-    assert cfg.attack_threshold >= 0.65
+    y_true = ["benign"] * 20
+    cfg = calibrate_thresholds(probs, y_true, classes, target_benign_fpr=0.01, target_immediate_fpr=0.005)
+    # recon_scanner needs >= 0.85 to suppress its benign FP, while injection_sqli_xss stays low (0.35)!
+    assert cfg.per_class_thresholds["recon_scanner"] >= 0.85
+    assert cfg.per_class_thresholds["injection_sqli_xss"] == 0.35
 
 
 def test_train_and_evaluate_baseline_end_to_end_on_tiny_data(tmp_path: Path) -> None:
