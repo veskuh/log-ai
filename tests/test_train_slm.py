@@ -55,16 +55,16 @@ def test_compute_class_weights_boosts_rare_classes() -> None:
     assert float(w[2]) == 1.0
 
 
-def test_stratified_cap_preserves_all_rare_and_synthetic_rows() -> None:
+def test_stratified_cap_preserves_all_rare_and_upsamples_synthetic_rows() -> None:
     df = pd.DataFrame(
         [{"label": "benign", "source": "real_silver"}] * 100
         + [{"label": "injection_sqli_xss", "source": "real_silver"}] * 5
         + [{"label": "benign", "source": "synthetic_train"}] * 10
     )
-    capped = stratified_cap_train_df(df, max_samples=40, seed=42)
-    assert len(capped) <= 41
+    capped = stratified_cap_train_df(df, max_samples=50, synthetic_upsample=3, seed=42)
+    assert len(capped) <= 51
     assert int((capped["label"] == "injection_sqli_xss").sum()) == 5
-    assert int((capped["source"] == "synthetic_train").sum()) == 10
+    assert int((capped["source"] == "synthetic_train").sum()) == 30
 
 
 def test_train_slm_model_offline_saves_checkpoint_and_metadata(tmp_path: Path) -> None:

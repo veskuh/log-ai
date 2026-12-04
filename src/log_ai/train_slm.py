@@ -49,10 +49,11 @@ class SLMTrainConfig:
     batch_size: int = 32
     eval_batch_size: int = 64
     epochs: int = 3
-    learning_rate: float = 3e-5
+    learning_rate: float = 5e-5
     weight_decay: float = 0.01
     warmup_ratio: float = 0.1
     max_train_samples: int | None = 50_000
+    synthetic_upsample: int = 3
     seed: int = 42
     device: str = "auto"
     n_bootstrap: int = 200
@@ -125,14 +126,23 @@ def stratified_cap_train_df(
     df: pd.DataFrame,
     *,
     max_samples: int | None,
+    synthetic_upsample: int = 1,
     seed: int = 42,
 ) -> pd.DataFrame:
-    """Cap large majority classes while keeping 100% of rare classes and synthetic rows."""
+    """Cap large majority classes while keeping 100% of rare classes and upsampling train synthetics."""
+    has_source = "source" in df.columns
+    is_syn = (df["source"] == "synthetic_train") if has_source else pd.Series(False, index=df.index)
+
+    if synthetic_upsample > 1 and is_syn.any():
+        syn_rows = df[is_syn]
+        extra = pd.concat([syn_rows] * (synthetic_upsample - 1), ignore_index=True)
+        df = pd.concat([df, extra], ignore_index=True)
+        is_syn = df["source"] == "synthetic_train"
+
     if max_samples is None or len(df) <= max_samples:
-        return df.reset_index(drop=True)
+        return df.sample(frac=1.0, random_state=seed).reset_index(drop=True)
 
     keep_all_labels = {"injection_sqli_xss", "auth_bruteforce_abuse", "open_proxy_ssrf", "path_traversal_rce"}
-    is_syn = (df["source"] == "synthetic_train") if "source" in df.columns else pd.Series(False, index=df.index)
     must_keep_mask = is_syn | df["label"].isin(keep_all_labels)
     must_keep = df[must_keep_mask]
     rest = df[~must_keep_mask]
@@ -282,7 +292,10 @@ def train_slm_model(
 
     train_df_full = pd.read_parquet(config.data_dir / "train.parquet")
     train_df = stratified_cap_train_df(
-        train_df_full, max_samples=config.max_train_samples, seed=config.seed
+        train_df_full,
+        max_samples=config.max_train_samples,
+        synthetic_upsample=config.synthetic_upsample,
+        seed=config.seed,
     )
     val_df = pd.read_parquet(config.data_dir / "val.parquet")
 
@@ -426,9 +439,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--output-dir", type=Path, default=Path("models/slm"))
     parser.add_argument("--model-name", type=str, default="sentence-transformers/all-MiniLM-L6-v2")
-    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--epochs", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--max-train-samples", type=int, default=50_000)
+    parser.add_argument("--learning-rate", type=float, default=5e-5)
+    parser.add_argument("--max-train-samples", type=int, default=30_000)
+    parser.add_argument("--synthetic-upsample", type=int, default=3)
     parser.add_argument("--device", type=str, default="auto")
     args = parser.parse_args(argv)
 
@@ -438,7 +453,9 @@ def main(argv: list[str] | None = None) -> int:
         model_name=args.model_name,
         epochs=args.epochs,
         batch_size=args.batch_size,
+        learning_rate=args.learning_rate,
         max_train_samples=args.max_train_samples,
+        synthetic_upsample=args.synthetic_upsample,
         device=args.device,
     )
     report = train_slm_model(cfg)
