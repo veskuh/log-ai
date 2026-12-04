@@ -1,9 +1,350 @@
-"""CLI entrypoint placeholder (implemented in Phase 3)."""
+"""Production CLI entrypoint for Hermes-driven periodic polling and daily digests.
+
+Subcommands:
+- `log-ai run --config <yaml> [--no-pull]` — Pull new deltas, score with configured backend
+  (`onnx` or `tfidf`), update SQLite state & daily digest, emit strict-schema JSON.
+- `log-ai digest --config <yaml> [--date YYYY-MM-DD|today|yesterday]` — Finalize daily Markdown
+  report atomically and print an aggregate-only executive summary.
+- `log-ai score-file --config <yaml> --file <path> [--limit N]` — Stateless local file scoring.
+"""
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+import time
+from collections import Counter, defaultdict
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from log_ai import __version__
+from log_ai.classifier import LogClassifier, load_classifier
+from log_ai.config import AppConfig, load_app_config
+from log_ai.features import RollingWindowTracker, WindowFeatures
+from log_ai.parser import ParsedAccessRecord, iter_log_file, parse_access_line
+from log_ai.puller import PullError, pull_logs
+from log_ai.reporter import (
+    ImmediateAlertItem,
+    build_immediate_alert,
+    build_run_output_json,
+    should_escalate_immediate,
+    write_daily_digest_atomic,
+)
+from log_ai.site_profile import load_site_profile
+from log_ai.state import StateStore
+
+
+def _day_from_ts(ts: float | None) -> str:
+    effective = ts if ts is not None else time.time()
+    return datetime.fromtimestamp(effective, tz=UTC).strftime("%Y-%m-%d")
+
+
+def _resolve_date_arg(raw_date: str) -> str:
+    low = raw_date.strip().lower()
+    now_utc = datetime.now(tz=UTC)
+    if low == "today":
+        return now_utc.strftime("%Y-%m-%d")
+    if low == "yesterday":
+        return (now_utc - timedelta(days=1)).strftime("%Y-%m-%d")
+    datetime.strptime(raw_date, "%Y-%m-%d")
+    return raw_date
+
+
+def _process_chunk(
+    *,
+    records: list[ParsedAccessRecord],
+    windows: list[WindowFeatures],
+    classifier: LogClassifier,
+    cfg: AppConfig,
+    store: StateStore,
+    alert_seq_start: int,
+) -> tuple[list[ImmediateAlertItem], set[str], int]:
+    preds = classifier.predict_records(records, windows, batch_size=cfg.model.batch_size)
+    immediate_alerts: list[ImmediateAlertItem] = []
+    touched_days: set[str] = set()
+    digest_events = 0
+
+    day_total: Counter[str] = Counter()
+    day_parse_err: Counter[str] = Counter()
+    day_label_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    day_ip_label: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
+    day_incidents: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    alert_seq = alert_seq_start
+    for rec, win, pred in zip(records, windows, preds, strict=True):
+        day = _day_from_ts(rec.timestamp)
+        touched_days.add(day)
+        day_total[day] += 1
+        if rec.parse_error:
+            day_parse_err[day] += 1
+        day_label_counts[day][pred.label] += 1
+
+        if pred.label != "benign":
+            digest_events += 1
+            day_ip_label[day][(rec.ip, pred.label)] += 1
+
+        escalate, reason = should_escalate_immediate(rec, pred, cfg.reporting)
+        if escalate:
+            ev_ts = rec.timestamp if rec.timestamp is not None else time.time()
+            if store.should_alert(
+                ip=rec.ip,
+                label=pred.label,
+                now_ts=ev_ts,
+                cooldown_seconds=cfg.state.alert_cooldown_seconds,
+            ):
+                alert_seq += 1
+                alert = build_immediate_alert(
+                    alert_id=f"{day}-{alert_seq:04d}",
+                    record=rec,
+                    window=win,
+                    pred=pred,
+                    reason=reason,
+                    rep_cfg=cfg.reporting,
+                )
+                immediate_alerts.append(alert)
+                store.record_alert_sent(ip=rec.ip, label=pred.label, now_ts=ev_ts)
+                day_incidents[day].append(
+                    {
+                        "timestamp": alert.timestamp,
+                        "ip": alert.ip,
+                        "label": alert.label,
+                        "confidence": alert.confidence,
+                        "status": alert.status,
+                        "sanitized_path": alert.untrusted_sample_path,
+                    }
+                )
+
+    for day in sorted(touched_days):
+        store.record_daily_batch(
+            day=day,
+            total_lines=day_total[day],
+            parse_errors=day_parse_err[day],
+            label_counts=dict(day_label_counts[day]),
+            ip_label_counts=dict(day_ip_label[day]),
+            immediate_incidents=day_incidents[day],
+        )
+
+    return immediate_alerts, touched_days, digest_events
+
+
+def run_poll(
+    cfg: AppConfig,
+    *,
+    no_pull: bool = False,
+    classifier: LogClassifier | None = None,
+) -> dict[str, Any]:
+    """Execute one bounded poll-and-score cycle and return strict-schema JSON payload."""
+    if not no_pull:
+        pull_logs(cfg.pull)
+
+    profile = load_site_profile(cfg.site_profile_path)
+    clf = classifier if classifier is not None else load_classifier(cfg.model)
+
+    active_name = cfg.pull.files[0]
+    rotated_name = cfg.pull.files[1] if len(cfg.pull.files) > 1 else None
+    active_path = cfg.pull.local_cache_dir / active_name
+    rotated_path = (cfg.pull.local_cache_dir / rotated_name) if rotated_name else None
+
+    total_analyzed = 0
+    total_parse_errors = 0
+    total_digest_events = 0
+    all_alerts: list[ImmediateAlertItem] = []
+    touched_days: set[str] = set()
+    latest_ts = 0.0
+
+    with StateStore(cfg.state.db_path) as store:
+        tracker = RollingWindowTracker(
+            window_seconds=cfg.state.window_seconds,
+            profile=profile,
+        )
+        # Restore recent rolling IP events from previous runs
+        recent_rows = store.load_window_events(min_timestamp=0.0)
+        if recent_rows:
+            max_prev_ts = max(r[1] for r in recent_rows)
+            latest_ts = max_prev_ts
+            tracker.load_recent(
+                [r for r in recent_rows if r[1] >= max_prev_ts - cfg.state.window_seconds]
+            )
+
+        slices = store.resolve_read_plan(
+            file_key=active_name,
+            active_path=active_path,
+            rotated_path=rotated_path,
+        )
+
+        budget_left = cfg.model.max_lines_per_run
+        chunk_limit = cfg.model.checkpoint_every
+
+        for sl in slices:
+            if budget_left <= 0:
+                break
+            chunk_records: list[ParsedAccessRecord] = []
+            chunk_windows: list[WindowFeatures] = []
+            last_end_offset = sl.start_offset
+
+            for bl in iter_log_file(sl.path, start_offset=sl.start_offset, require_newline=True):
+                rec = parse_access_line(
+                    bl.raw,
+                    profile=profile,
+                    line_truncated=bl.line_truncated,
+                    original_line_bytes=bl.original_byte_len,
+                )
+                win = tracker.observe(rec)
+                chunk_records.append(rec)
+                chunk_windows.append(win)
+                last_end_offset = bl.end_offset
+                total_analyzed += 1
+                if rec.parse_error:
+                    total_parse_errors += 1
+                if rec.timestamp is not None and rec.timestamp > latest_ts:
+                    latest_ts = rec.timestamp
+
+                budget_left -= 1
+                if len(chunk_records) >= chunk_limit or budget_left <= 0:
+                    alerts, days, d_ev = _process_chunk(
+                        records=chunk_records,
+                        windows=chunk_windows,
+                        classifier=clf,
+                        cfg=cfg,
+                        store=store,
+                        alert_seq_start=len(all_alerts),
+                    )
+                    all_alerts.extend(alerts)
+                    touched_days.update(days)
+                    total_digest_events += d_ev
+                    if sl.update_cursor:
+                        store.set_cursor(active_name, sl.inode, last_end_offset)
+                    chunk_records.clear()
+                    chunk_windows.clear()
+                    if budget_left <= 0:
+                        break
+
+            if chunk_records:
+                alerts, days, d_ev = _process_chunk(
+                    records=chunk_records,
+                    windows=chunk_windows,
+                    classifier=clf,
+                    cfg=cfg,
+                    store=store,
+                    alert_seq_start=len(all_alerts),
+                )
+                all_alerts.extend(alerts)
+                touched_days.update(days)
+                total_digest_events += d_ev
+                if sl.update_cursor:
+                    store.set_cursor(active_name, sl.inode, last_end_offset)
+            elif sl.update_cursor and store.get_cursor(active_name) is None:
+                # Initialize cursor even if file exists with 0 complete lines
+                store.set_cursor(active_name, sl.inode, last_end_offset)
+
+        # Persist active 60s window events cleanly for the next short-lived CLI run
+        prune_before = max(0.0, latest_ts - cfg.state.window_seconds)
+        store.save_window_events(tracker.export_recent(prune_before), prune_before=prune_before)
+
+        last_report_path: Path | None = None
+        for day in sorted(touched_days):
+            summary = store.get_daily_summary(day)
+            last_report_path = write_daily_digest_atomic(cfg.reporting.reports_dir, summary)
+
+    return build_run_output_json(
+        backend=clf.backend_name,
+        new_lines_analyzed=total_analyzed,
+        parse_errors=total_parse_errors,
+        digest_events_added=total_digest_events,
+        immediate_alerts=all_alerts,
+        digest_report_path=last_report_path,
+    )
+
+
+def run_digest(cfg: AppConfig, *, date_str: str = "yesterday") -> dict[str, Any]:
+    """Finalize daily Markdown report for `date_str` and return an aggregate-only summary."""
+    day = _resolve_date_arg(date_str)
+    with StateStore(cfg.state.db_path) as store:
+        summary = store.get_daily_summary(day)
+    report_path = write_daily_digest_atomic(cfg.reporting.reports_dir, summary)
+    benign = summary.counts_by_label.get("benign", 0)
+    suspicious = max(0, summary.total_lines - benign)
+    return {
+        "schema_version": 1,
+        "status": "ok",
+        "day": day,
+        "report_path": str(report_path),
+        "total_lines": summary.total_lines,
+        "benign_lines": benign,
+        "suspicious_lines": suspicious,
+        "immediate_alerts": summary.immediate_alerts,
+        "parse_errors": summary.parse_errors,
+        "counts_by_label": summary.counts_by_label,
+        "top_attacking_ips": [
+            {"ip": ip, "hits": cnt, "top_class": lbl} for ip, cnt, lbl in summary.top_attacking_ips
+        ],
+    }
+
+
+def run_score_file(
+    cfg: AppConfig,
+    *,
+    file_path: Path,
+    limit: int | None = None,
+    classifier: LogClassifier | None = None,
+) -> dict[str, Any]:
+    """Statelessly score a single local log file (plain, .gz, or .xz) for dry runs & debugging."""
+    profile = load_site_profile(cfg.site_profile_path)
+    clf = classifier if classifier is not None else load_classifier(cfg.model)
+    tracker = RollingWindowTracker(window_seconds=cfg.state.window_seconds, profile=profile)
+
+    records: list[ParsedAccessRecord] = []
+    windows: list[WindowFeatures] = []
+    for bl in iter_log_file(file_path, require_newline=False):
+        rec = parse_access_line(
+            bl.raw,
+            profile=profile,
+            line_truncated=bl.line_truncated,
+            original_line_bytes=bl.original_byte_len,
+        )
+        records.append(rec)
+        windows.append(tracker.observe(rec))
+        if limit is not None and len(records) >= limit:
+            break
+
+    preds = clf.predict_records(records, windows, batch_size=cfg.model.batch_size)
+    counts = Counter(p.label for p in preds)
+    alerts: list[ImmediateAlertItem] = []
+    for idx, (rec, win, pred) in enumerate(zip(records, windows, preds, strict=True), start=1):
+        esc, reason = should_escalate_immediate(rec, pred, cfg.reporting)
+        if esc:
+            alerts.append(
+                build_immediate_alert(
+                    alert_id=f"file-{idx:05d}",
+                    record=rec,
+                    window=win,
+                    pred=pred,
+                    reason=reason,
+                    rep_cfg=cfg.reporting,
+                )
+            )
+    return {
+        "schema_version": 1,
+        "status": "ok",
+        "backend": clf.backend_name,
+        "file": str(file_path),
+        "lines_scored": len(records),
+        "counts_by_label": dict(counts),
+        "immediate_alert_count": len(alerts),
+        "sample_immediate_alerts": [
+            {
+                "ip": a.ip,
+                "label": a.label,
+                "reason": a.reason,
+                "status": a.status,
+                "confidence": a.confidence,
+                "untrusted_sample_path": a.untrusted_sample_path,
+            }
+            for a in alerts[:10]
+        ],
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -12,14 +353,49 @@ def main(argv: list[str] | None = None) -> int:
         description="Nginx attack detection CLI powered by an INT8 ONNX encoder SLM.",
     )
     parser.add_argument("--version", action="store_true", help="Print version and exit.")
+    sub = parser.add_subparsers(dest="command")
+
+    p_run = sub.add_parser("run", help="Pull new log deltas, score batch, emit alert JSON.")
+    p_run.add_argument("--config", type=Path, required=True)
+    p_run.add_argument("--no-pull", action="store_true", help="Skip SSH/rsync pull (local replay).")
+
+    p_dig = sub.add_parser("digest", help="Finalize daily Markdown digest and print summary JSON.")
+    p_dig.add_argument("--config", type=Path, required=True)
+    p_dig.add_argument("--date", type=str, default="yesterday")
+
+    p_sf = sub.add_parser("score-file", help="Statelessly score a local Nginx log file.")
+    p_sf.add_argument("--config", type=Path, required=True)
+    p_sf.add_argument("--file", type=Path, required=True)
+    p_sf.add_argument("--limit", type=int, default=None)
+
     args = parser.parse_args(argv)
     if args.version:
-        from log_ai import __version__
-
         print(__version__)
         return 0
-    parser.print_help()
-    return 0
+
+    if args.command is None:
+        parser.print_help()
+        return 0
+
+    try:
+        cfg = load_app_config(args.config)
+        if args.command == "run":
+            out = run_poll(cfg, no_pull=args.no_pull)
+        elif args.command == "digest":
+            out = run_digest(cfg, date_str=args.date)
+        elif args.command == "score-file":
+            out = run_score_file(cfg, file_path=args.file, limit=args.limit)
+        else:
+            parser.print_help()
+            return 2
+        print(json.dumps(out, indent=2))
+        return 0
+    except PullError as exc:
+        print(json.dumps({"schema_version": 1, "status": "pull_error", "error": str(exc)}))
+        return 1
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(json.dumps({"schema_version": 1, "status": "error", "error": str(exc)}))
+        return 1
 
 
 if __name__ == "__main__":
