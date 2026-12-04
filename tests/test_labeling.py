@@ -81,11 +81,34 @@ def test_protocol_abuse_and_rce_and_injection_and_ssrf() -> None:
     assert ssrf.label == "open_proxy_ssrf"
 
 
-def test_auth_bruteforce_requires_window_burst() -> None:
+def test_auth_bruteforce_requires_window_burst_and_avoids_normal_rss_200_spillover() -> None:
     burst_win = WindowFeatures(reqs=10, err_rate=0.9, auth_err=8, uniq_paths=1)
     dec, _ = _label(method="POST", target="/rss/accounts/ClientLogin", status=401, window=burst_win)
     assert dec.label == "auth_bruteforce_abuse"
     assert dec.family == "auth:rss_burst"
+
+    # Post-burst 200 on explicit login or WebDAV auth endpoint is flagged as compromise
+    dec_login_200, _ = _label(
+        method="POST", target="/rss/accounts/ClientLogin", status=200, window=burst_win
+    )
+    assert dec_login_200.label == "auth_bruteforce_abuse"
+
+    dec_dav_200, _ = _label(
+        method="PROPFIND", target="/webdav/", status=200, window=burst_win
+    )
+    assert dec_dav_200.label == "auth_bruteforce_abuse"
+
+    # Normal GET /rss/v1/entries 200 from a shared NAT IP after a burst stays benign
+    dec_rss_get, _ = _label(
+        method="GET", target="/rss/v1/entries", status=200, window=burst_win
+    )
+    assert dec_rss_get.label == "benign"
+
+    # Raw (un-decoded) percent-encoded payload in User-Agent is also matched symmetrically
+    dec_raw_ua, _ = _label(
+        target="/", ua="Mozilla/5.0 %2e%2e/etc/passwd", status=200
+    )
+    assert dec_raw_ua.label == "path_traversal_rce"
 
 
 def test_recon_scanners_and_405_root_probes() -> None:

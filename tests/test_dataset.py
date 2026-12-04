@@ -9,10 +9,13 @@ import pandas as pd
 import pytest
 
 from log_ai.dataset import (
+    DATASET_SCHEMA,
     DatasetBuildConfig,
+    _select_stratified_gold_candidates,
     build_datasets,
     finalize_gold_dataset,
     redact_sensitive_query,
+    rows_to_dataframe,
 )
 
 
@@ -129,3 +132,55 @@ def test_redact_sensitive_query_masks_credentials() -> None:
     assert "Passwd=[REDACTED]" in redacted
     assert "token=[REDACTED]" in redacted
     assert "page=2" in redacted
+
+
+def test_gold_selection_respects_target_size_and_samples_401_uniformly() -> None:
+    # Build 2000 silver rows: 400 x HTTP 401 spread from idx 0..1999 + mixed other classes
+    rows = []
+    for i in range(2000):
+        is_401 = i % 5 == 0
+        lbl = "benign" if i % 3 == 0 else ("secret_cms_probe" if i % 2 == 0 else "recon_scanner")
+        rows.append(
+            {
+                "text": f"row-{i}",
+                "label": lbl,
+                "family": "test",
+                "source": "real_silver",
+                "subsuite": "real",
+                "session_id": "",
+                "session_label": "",
+                "timestamp": float(i),
+                "day": "2026-11-01",
+                "method": "GET",
+                "path": f"/p/{i}",
+                "query": "",
+                "proto": "HTTP/1.1",
+                "status": 401 if is_401 else 200,
+                "bytes_sent": 100,
+                "referrer_type": "none",
+                "user_agent": "UA",
+                "parse_error": False,
+                "line_truncated": False,
+                "win_reqs": 1,
+                "win_err_rate": 0.0,
+                "win_auth_err": 1 if is_401 else 0,
+                "win_uniq_paths": 1,
+            }
+        )
+
+    candidates = _select_stratified_gold_candidates(rows, target_size=200, seed=42)
+    assert len(candidates) == 200
+    # Verify 401 candidates come from both early and late halves of the test window
+    idx_401 = [c["silver_row_index"] for c in candidates if c["status"] == 401]
+    assert any(idx < 500 for idx in idx_401)
+    assert any(idx > 1500 for idx in idx_401)
+
+
+def test_empty_dataset_dataframe_preserves_full_parquet_schema(tmp_path: Path) -> None:
+    empty_df = rows_to_dataframe([])
+    out = tmp_path / "empty.parquet"
+    empty_df.to_parquet(out, index=False)
+
+    reloaded = pd.read_parquet(out)
+    assert len(reloaded) == 0
+    assert list(reloaded.columns) == list(DATASET_SCHEMA.keys())

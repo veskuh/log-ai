@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import lzma
 from pathlib import Path
@@ -116,17 +117,20 @@ def test_iter_bounded_lines_enforces_16kib_cap_and_partial_eof() -> None:
     assert lines_all[2].raw == b"partial_no_nl"
 
 
-def test_iter_log_file_reads_plain_and_xz(tmp_path: Path) -> None:
+def test_iter_log_file_reads_plain_gz_and_xz(tmp_path: Path) -> None:
     content = (
         b'192.0.2.1 - - [20/Nov/2026:00:44:05 +0100] "GET / HTTP/1.1" 200 10 "-" "UA"\n'
         b'192.0.2.2 - - [20/Nov/2026:00:44:06 +0100] "GET /a HTTP/1.1" 404 10 "-" "UA"\n'
     )
     plain = tmp_path / "access.log"
     plain.write_bytes(content)
+    gz_file = tmp_path / "access.log.1.gz"
+    gz_file.write_bytes(gzip.compress(content))
     xz_file = tmp_path / "access.log.xz"
     xz_file.write_bytes(lzma.compress(content))
 
     assert len(list(iter_log_file(plain))) == 2
+    assert len(list(iter_log_file(gz_file))) == 2
     assert len(list(iter_log_file(xz_file))) == 2
 
 

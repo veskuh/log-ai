@@ -9,6 +9,7 @@ Key safety properties:
 
 from __future__ import annotations
 
+import gzip
 import lzma
 import re
 from collections.abc import Iterator
@@ -184,10 +185,18 @@ def iter_log_file(
     start_offset: int = 0,
     require_newline: bool = False,
 ) -> Iterator[BoundedLine]:
-    """Read a plain or `.xz` compressed log file with bounded per-line memory."""
+    """Read a plain, `.gz`, or `.xz` compressed log file with bounded per-line memory."""
     file_path = Path(path)
     if file_path.suffix == ".xz":
         with lzma.open(file_path, "rb") as fh:
+            yield from iter_bounded_lines(
+                fh,
+                max_line_bytes=max_line_bytes,
+                start_offset=start_offset,
+                require_newline=require_newline,
+            )
+    elif file_path.suffix == ".gz":
+        with gzip.open(file_path, "rb") as fh:
             yield from iter_bounded_lines(
                 fh,
                 max_line_bytes=max_line_bytes,

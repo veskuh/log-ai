@@ -179,6 +179,25 @@ def _detect_secret_cms_family(path: str) -> str | None:
     return None
 
 
+_LOGIN_ENDPOINT_RE = re.compile(
+    r"(?i)(?:clientlogin|/login(?:/|$)|/signin(?:/|$)|/auth(?:/|$)|/oauth(?:/|$)|/token(?:/|$))"
+)
+
+
+def _is_auth_compromise_target(record: ParsedAccessRecord, site: SiteProfile) -> bool:
+    """Return True if a 200 response after an auth-error burst targets a login/WebDAV auth endpoint."""
+    if _LOGIN_ENDPOINT_RE.search(record.path):
+        return True
+    return site.is_webdav_path(record.path) and record.method in (
+        "PROPFIND",
+        "PUT",
+        "MKCOL",
+        "MOVE",
+        "DELETE",
+        "OPTIONS",
+    )
+
+
 def weak_label_record(
     record: ParsedAccessRecord,
     window: WindowFeatures,
@@ -212,7 +231,10 @@ def weak_label_record(
     decoded_path = _safe_unquote(record.path)
     decoded_query = _safe_unquote(record.query)
     decoded_ua = _safe_unquote(record.user_agent)
-    combined_req = f"{record.path} {decoded_path} {record.query} {decoded_query} {decoded_ua}"
+    combined_req = (
+        f"{record.path} {decoded_path} {record.query} {decoded_query} "
+        f"{record.user_agent} {decoded_ua}"
+    )
 
     # 2. Path traversal / RCE
     rce_family = _detect_rce_family(combined_req)
@@ -233,8 +255,13 @@ def weak_label_record(
     if _SSRF_RE.search(combined_req):
         return LabelDecision("open_proxy_ssrf", "ssrf:metadata_or_scheme", "ssrf_signature")
 
-    # 5. Auth brute-force abuse (burst-aware, ignoring isolated RSS 401s & /images/ 403s)
-    if window.auth_err >= 5 and (record.status in (401, 403) or site.is_auth_path(record.path)):
+    # 5. Auth brute-force abuse (burst-aware, ignoring isolated RSS 401s, /images/ 403s,
+    # and normal non-login 200s from shared NAT IPs)
+    is_non_benign_auth_err = record.status == 401 or (
+        record.status == 403 and record.path not in site.benign_403_exact_paths
+    )
+    is_post_burst_compromise = record.status == 200 and _is_auth_compromise_target(record, site)
+    if window.auth_err >= 5 and (is_non_benign_auth_err or is_post_burst_compromise):
         if site.is_webdav_path(record.path):
             return LabelDecision("auth_bruteforce_abuse", "auth:webdav_burst", "auth_err_burst")
         if site.is_rss_path(record.path):

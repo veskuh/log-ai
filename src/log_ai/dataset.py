@@ -41,6 +41,41 @@ _SENSITIVE_QUERY_RE = re.compile(
     r"(?i)(\b(?:token|key|api_key|apikey|auth|password|passwd|secret|session|jwt|access_token|sig)=)([^&\s]+)"
 )
 
+DATASET_SCHEMA: dict[str, str] = {
+    "text": "string",
+    "label": "string",
+    "family": "string",
+    "source": "string",
+    "subsuite": "string",
+    "session_id": "string",
+    "session_label": "string",
+    "timestamp": "float64",
+    "day": "string",
+    "method": "string",
+    "path": "string",
+    "query": "string",
+    "proto": "string",
+    "status": "int64",
+    "bytes_sent": "int64",
+    "referrer_type": "string",
+    "user_agent": "string",
+    "parse_error": "bool",
+    "line_truncated": "bool",
+    "win_reqs": "int64",
+    "win_err_rate": "float64",
+    "win_auth_err": "int64",
+    "win_uniq_paths": "int64",
+}
+
+
+def rows_to_dataframe(rows: list[dict[str, Any]]) -> pd.DataFrame:
+    """Convert dataset rows into a typed DataFrame, preserving schema even when empty."""
+    if not rows:
+        return pd.DataFrame(
+            {col: pd.Series(dtype=dtype) for col, dtype in DATASET_SCHEMA.items()}
+        )
+    return pd.DataFrame(rows, columns=list(DATASET_SCHEMA.keys()))
+
 
 def redact_sensitive_query(text: str) -> str:
     """Redact secret query parameters before writing human-review audit files."""
@@ -128,21 +163,29 @@ def _select_stratified_gold_candidates(
     seed: int,
 ) -> list[dict[str, Any]]:
     """Select a stratified real-traffic sample strictly from the chronological test window."""
+    if not silver_rows or target_size <= 0:
+        return []
+
     rng = random.Random(seed)
     selected_indices: set[int] = set()
 
-    # 1. Include 100% of rare/high-severity classes and critical status edge cases
+    # 1. Include 100% of rare/high-severity classes and parse_error records
     must_include_classes = {"injection_sqli_xss", "auth_bruteforce_abuse"}
+    critical_status_pool: list[int] = []
     for idx, row in enumerate(silver_rows):
-        is_rare_or_err = row["label"] in must_include_classes or row["parse_error"]
-        is_critical_status = (
-            row["status"] in (401, 500) and len(selected_indices) < target_size // 2
-        )
-        if is_rare_or_err or is_critical_status:
+        if row["label"] in must_include_classes or row["parse_error"]:
             selected_indices.add(idx)
+        elif row["status"] in (401, 500):
+            critical_status_pool.append(idx)
 
-    # 2. Stratified quotas across remaining classes & hard benign buckets
-    quotas: dict[str, int] = {
+    # 2. Uniformly sample 401/500 rows across the entire test window (avoiding start-of-window bias)
+    remaining_budget = max(0, target_size - len(selected_indices))
+    if critical_status_pool and remaining_budget > 0:
+        crit_cap = min(len(critical_status_pool), max(1, target_size // 5), remaining_budget)
+        selected_indices.update(rng.sample(critical_status_pool, crit_cap))
+
+    # 3. Stratified quotas scaled strictly within remaining budget so total never overshoots target_size
+    base_weights: dict[str, int] = {
         "path_traversal_rce": 150,
         "open_proxy_ssrf": 100,
         "protocol_abuse": 120,
@@ -164,22 +207,30 @@ def _select_stratified_gold_candidates(
                 or row["win_reqs"] >= 8
             )
             buckets["benign_hard_neg" if is_hard else "benign_general"].append(idx)
-        elif lbl in quotas:
+        elif lbl in base_weights:
             buckets[lbl].append(idx)
 
-    for bucket_name, quota in quotas.items():
-        pool = buckets[bucket_name]
-        if not pool:
-            continue
-        k = min(quota, len(pool))
-        selected_indices.update(rng.sample(pool, k))
+    remaining_budget = max(0, target_size - len(selected_indices))
+    total_weight = sum(base_weights.values())
+    if remaining_budget > 0 and total_weight > 0:
+        for bucket_name, weight in base_weights.items():
+            if remaining_budget <= 0:
+                break
+            pool = buckets[bucket_name]
+            if not pool:
+                continue
+            scaled_quota = max(1, int(remaining_budget * (weight / total_weight)))
+            # Keep total strictly bounded by target_size
+            k = min(scaled_quota, len(pool), max(0, target_size - len(selected_indices)))
+            if k > 0:
+                selected_indices.update(rng.sample(pool, k))
 
-    # Top up from remaining pool if below target_size and pool has more rows
+    # 4. Top up uniformly from remaining pool if still below target_size
     if len(selected_indices) < target_size:
-        remaining = [i for i in range(len(silver_rows)) if i not in selected_indices]
-        extra = min(target_size - len(selected_indices), len(remaining))
+        remaining_pool = [i for i in range(len(silver_rows)) if i not in selected_indices]
+        extra = min(target_size - len(selected_indices), len(remaining_pool))
         if extra > 0:
-            selected_indices.update(rng.sample(remaining, extra))
+            selected_indices.update(rng.sample(remaining_pool, extra))
 
     ordered = sorted(selected_indices)
     audit_items: list[dict[str, Any]] = []
@@ -424,13 +475,13 @@ def build_datasets(config: DatasetBuildConfig) -> dict[str, Any]:
         seed=config.seed + 400,
     )
 
-    # 8. Persist outputs
-    pd.DataFrame(train_rows).to_parquet(config.output_dir / "train.parquet", index=False)
-    pd.DataFrame(val_rows).to_parquet(config.output_dir / "val.parquet", index=False)
-    pd.DataFrame(silver_test_rows).to_parquet(
+    # 8. Persist outputs with explicit schema (safe even for empty splits)
+    rows_to_dataframe(train_rows).to_parquet(config.output_dir / "train.parquet", index=False)
+    rows_to_dataframe(val_rows).to_parquet(config.output_dir / "val.parquet", index=False)
+    rows_to_dataframe(silver_test_rows).to_parquet(
         config.output_dir / "real_silver_test.parquet", index=False
     )
-    pd.DataFrame(syn_test_rows).to_parquet(
+    rows_to_dataframe(syn_test_rows).to_parquet(
         config.output_dir / "synthetic_robustness_test.parquet", index=False
     )
 
