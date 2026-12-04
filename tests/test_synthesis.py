@@ -9,6 +9,7 @@ from log_ai.synthesis import (
     generate_adversarial_padding_examples,
     generate_synthetic_requests,
     generate_synthetic_sessions,
+    generate_train_padded_examples,
     get_family_sets,
 )
 
@@ -97,3 +98,11 @@ def test_synthetic_sessions_produce_coherent_rolling_windows() -> None:
     benign_rss = [ex for ex in test_sess if ex.family == "syn_sess:benign_rss_sync_test"]
     assert all(ex.label == "benign" for ex in benign_rss)
     assert max(ex.window.auth_err for ex in benign_rss) <= 2
+
+
+def test_train_padded_examples_include_benign_long_urls_and_stay_disjoint_from_test() -> None:
+    train_pad = generate_train_padded_examples(repeats=2, seed=5)
+    test_pad = generate_adversarial_padding_examples(repeats=2, seed=7)
+    assert {ex.family for ex in train_pad}.isdisjoint({ex.family for ex in test_pad})
+    assert any(ex.label == "benign" and "trunc=1" in format_model_input(ex.record, ex.window) for ex in train_pad)
+    assert any("mid_sig=1" in format_model_input(ex.record, ex.window) for ex in train_pad)

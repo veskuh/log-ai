@@ -35,6 +35,7 @@ from log_ai.synthesis import (
     generate_adversarial_padding_examples,
     generate_synthetic_requests,
     generate_synthetic_sessions,
+    generate_train_padded_examples,
 )
 
 _SENSITIVE_QUERY_RE = re.compile(
@@ -93,6 +94,7 @@ class DatasetBuildConfig:
     gold_target_size: int = 1200
     syn_train_per_spec: int = 40
     syn_train_sessions_per_type: int = 25
+    syn_train_padding_repeats: int = 25
     syn_test_per_spec: int = 15
     syn_test_sessions_per_type: int = 12
     syn_padding_repeats: int = 8
@@ -415,11 +417,16 @@ def build_datasets(config: DatasetBuildConfig) -> dict[str, Any]:
                 )
             )
 
-    # 4. Append train-family-only synthetic requests & sessions to TRAIN split
+    # 4. Append train-family-only synthetic requests, padded examples & sessions to TRAIN split
     syn_train_reqs = generate_synthetic_requests(
         split="train",
         per_spec=config.syn_train_per_spec,
         seed=config.seed,
+        profile=profile,
+    )
+    syn_train_pad = generate_train_padded_examples(
+        repeats=config.syn_train_padding_repeats,
+        seed=config.seed + 2,
         profile=profile,
     )
     syn_train_sess = generate_synthetic_sessions(
@@ -428,7 +435,7 @@ def build_datasets(config: DatasetBuildConfig) -> dict[str, Any]:
         seed=config.seed + 1,
         profile=profile,
     )
-    for ex in syn_train_reqs + syn_train_sess:
+    for ex in syn_train_reqs + syn_train_pad + syn_train_sess:
         train_rows.append(_synthetic_to_row(ex, source="synthetic_train"))
 
     # 5. Unaltered real VAL & real SILVER TEST splits
