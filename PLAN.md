@@ -234,7 +234,8 @@ log-ai/
 │       ├── state.py                # SQLite cursor (logrotate-safe), IP windows & alert cooldowns
 │       ├── puller.py               # Restricted SSH/rsync incremental log fetcher
 │       ├── reporter.py             # Sanitizer, redactor, deterministic Telegram & Markdown templates
-│       └── cli.py                  # Entrypoint (`log-ai run`, `log-ai digest`, `log-ai score-file`)
+│       ├── trends.py               # Daily Markdown digest parser & offline HTML/JSON/CSV trends visualizer
+│       └── cli.py                  # Entrypoint (`log-ai run`, `log-ai digest`, `log-ai score-file`, `log-ai trends`)
 ├── tests/                          # Unit & integration tests (RFC 5737 IPs & example.com only)
 └── deploy/
     ├── config.example.yaml         # Sample runtime configuration (anonymized)

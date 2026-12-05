@@ -6,14 +6,18 @@ Subcommands:
 - `log-ai digest --config <yaml> [--date YYYY-MM-DD|today|yesterday]` — Finalize daily Markdown
   report atomically and print an aggregate-only executive summary.
 - `log-ai score-file --config <yaml> --file <path> [--limit N]` — Stateless local file scoring.
+- `log-ai trends [--reports-dir <dir>] [--out <path>] [--format html|json|csv] [--open]` —
+  Parse daily Markdown digests and render an offline interactive trends dashboard.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
+import webbrowser
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -35,6 +39,12 @@ from log_ai.reporter import (
 )
 from log_ai.site_profile import SiteProfile, load_site_profile
 from log_ai.state import StateStore
+from log_ai.trends import (
+    build_trends_payload,
+    load_reports_dir,
+    render_trends_csv,
+    render_trends_html,
+)
 
 
 def _day_from_ts(ts: float | None) -> str:
@@ -350,6 +360,90 @@ def run_score_file(
     }
 
 
+def _resolve_reports_dir(
+    reports_dir: Path | None,
+    config_path: Path | None,
+) -> Path:
+    if reports_dir is not None:
+        return reports_dir.expanduser()
+    env_dir = os.environ.get("LOG_AI_REPORTS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    if config_path is not None:
+        return load_app_config(config_path).reporting.reports_dir
+    raise ValueError(
+        "Provide --reports-dir, set LOG_AI_REPORTS_DIR, or pass --config with reporting.reports_dir."
+    )
+
+
+def run_trends(
+    *,
+    reports_dir: Path,
+    fmt: str = "html",
+    out_path: Path | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    days: int | None = None,
+    open_browser: bool = False,
+) -> tuple[str | None, dict[str, Any]]:
+    """Aggregate daily reports and render HTML, JSON, or CSV trends output.
+
+    Returns `(raw_stdout_text, status_dict)`. When `raw_stdout_text` is not None
+    (JSON/CSV without `--out`), the caller prints it directly to stdout.
+    """
+    reports = load_reports_dir(reports_dir, since=since, until=until, days=days)
+    payload = build_trends_payload(reports)
+
+    if fmt == "html":
+        target = (out_path or Path("log-ai-trends.html")).expanduser()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        html = render_trends_html(payload)
+        target.write_text(html, encoding="utf-8")
+        if open_browser:
+            webbrowser.open(target.resolve().as_uri())
+        return None, {
+            "schema_version": 1,
+            "status": "ok",
+            "format": "html",
+            "output_path": str(target.resolve()),
+            "date_range": payload["date_range"],
+            "totals": payload["totals"],
+        }
+
+    if fmt == "csv":
+        csv_text = render_trends_csv(payload)
+        if out_path is not None:
+            target = out_path.expanduser()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(csv_text, encoding="utf-8")
+            return None, {
+                "schema_version": 1,
+                "status": "ok",
+                "format": "csv",
+                "output_path": str(target.resolve()),
+                "date_range": payload["date_range"],
+                "totals": payload["totals"],
+            }
+        return csv_text, payload
+
+    if fmt == "json":
+        if out_path is not None:
+            target = out_path.expanduser()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            return None, {
+                "schema_version": 1,
+                "status": "ok",
+                "format": "json",
+                "output_path": str(target.resolve()),
+                "date_range": payload["date_range"],
+                "totals": payload["totals"],
+            }
+        return json.dumps(payload, indent=2), payload
+
+    raise ValueError(f"Unsupported trends format: {fmt!r}")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="log-ai",
@@ -376,6 +470,45 @@ def main(argv: list[str] | None = None) -> int:
     p_sf.add_argument("--file", type=Path, required=True)
     p_sf.add_argument("--limit", type=int, default=None)
 
+    p_tr = sub.add_parser(
+        "trends",
+        help="Parse daily Markdown digests and generate an offline trends dashboard.",
+    )
+    p_tr.add_argument(
+        "--reports-dir",
+        type=Path,
+        default=None,
+        help="Directory containing YYYY-MM-DD.md digests (or set LOG_AI_REPORTS_DIR).",
+    )
+    p_tr.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional config YAML to resolve reporting.reports_dir.",
+    )
+    p_tr.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Output path (defaults to ./log-ai-trends.html for HTML; stdout for json/csv).",
+    )
+    p_tr.add_argument(
+        "--format",
+        dest="fmt",
+        choices=("html", "json", "csv"),
+        default="html",
+        help="Output format (default: html).",
+    )
+    p_tr.add_argument("--days", type=int, default=None, help="Limit to the last N calendar days.")
+    p_tr.add_argument("--since", type=str, default=None, help="Start date inclusive (YYYY-MM-DD).")
+    p_tr.add_argument("--until", type=str, default=None, help="End date inclusive (YYYY-MM-DD).")
+    p_tr.add_argument(
+        "--open",
+        dest="open_browser",
+        action="store_true",
+        help="Open generated HTML dashboard in default browser.",
+    )
+
     args = parser.parse_args(argv)
     if args.version:
         print(__version__)
@@ -386,6 +519,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
+        if args.command == "trends":
+            reports_dir = _resolve_reports_dir(args.reports_dir, args.config)
+            raw_out, status = run_trends(
+                reports_dir=reports_dir,
+                fmt=args.fmt,
+                out_path=args.out,
+                since=args.since,
+                until=args.until,
+                days=args.days,
+                open_browser=args.open_browser,
+            )
+            if raw_out is not None:
+                print(raw_out, end="" if raw_out.endswith("\n") else "\n")
+            else:
+                print(json.dumps(status, indent=2))
+            return 0
+
         cfg = load_app_config(args.config)
         if args.command == "run":
             out = run_poll(cfg, no_pull=args.no_pull)

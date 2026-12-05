@@ -44,6 +44,7 @@ id_ed25519*
 id_rsa*
 logs_cache/
 reports/
+*-trends.html
 
 # Site-specific configs & local privacy denylist (commit only *.example.yaml)
 config.yaml
