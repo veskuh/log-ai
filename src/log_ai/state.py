@@ -167,13 +167,19 @@ class StateStore:
             # copytruncate rotation: same inode, smaller file
             return [ReadSlice(active_path, active_inode, 0, update_cursor=True)]
 
-        # Different inode -> standard rename rotation. Drain rotated file if it matches old inode.
+        # Different inode -> standard rename rotation. Drain uncompressed rotated file if inode matches.
+        # Note: assumes uncompressed rotated `.1` (logrotate `delaycompress`), since `st_size` on
+        # `.gz`/`.xz` files reflects compressed bytes rather than uncompressed byte offsets.
         slices: list[ReadSlice] = []
-        if rotated_path is not None and rotated_path.is_file():
+        if (
+            rotated_path is not None
+            and rotated_path.is_file()
+            and rotated_path.suffix.lower() not in (".gz", ".xz")
+        ):
             rot_st = rotated_path.stat()
             if int(rot_st.st_ino) == cursor.inode and int(rot_st.st_size) > cursor.byte_offset:
                 slices.append(
-                    ReadSlice(rotated_path, int(rot_st.st_ino), cursor.byte_offset, update_cursor=False)
+                    ReadSlice(rotated_path, int(rot_st.st_ino), cursor.byte_offset, update_cursor=True)
                 )
         slices.append(ReadSlice(active_path, active_inode, 0, update_cursor=True))
         return slices
@@ -293,6 +299,13 @@ class StateStore:
                         str(inc["sanitized_path"]),
                     ),
                 )
+
+    def get_daily_alert_count(self, day: str) -> int:
+        row = self._conn.execute(
+            "SELECT immediate_alerts FROM daily_meta WHERE day = ?",
+            (day,),
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
 
     def get_daily_summary(self, day: str, *, top_n_ips: int = 10) -> DailySummary:
         meta = self._conn.execute(

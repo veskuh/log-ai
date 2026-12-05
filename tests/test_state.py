@@ -36,8 +36,16 @@ def test_logrotate_rename_and_copytruncate_read_plans(tmp_path: Path) -> None:
             file_key="access.log", active_path=active, rotated_path=rotated
         )
         assert len(plan_rot) == 2
-        assert plan_rot[0].path == rotated and plan_rot[0].start_offset == 6 and not plan_rot[0].update_cursor
+        assert plan_rot[0].path == rotated and plan_rot[0].start_offset == 6 and plan_rot[0].update_cursor
         assert plan_rot[1].path == active and plan_rot[1].start_offset == 0 and plan_rot[1].update_cursor
+
+        # Compressed rotated .gz file is skipped safely (st_size is compressed bytes)
+        gz_rot = tmp_path / "access.log.1.gz"
+        gz_rot.write_bytes(b"0" * 50)
+        plan_gz = store.resolve_read_plan(
+            file_key="access.log", active_path=active, rotated_path=gz_rot
+        )
+        assert len(plan_gz) == 1 and plan_gz[0].path == active
 
         # Update cursor to new inode at offset 10, then simulate copytruncate (smaller size, same inode)
         new_ino = active.stat().st_ino

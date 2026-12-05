@@ -60,7 +60,6 @@ def _process_chunk(
     cfg: AppConfig,
     profile: SiteProfile,
     store: StateStore,
-    alert_seq_start: int,
 ) -> tuple[list[ImmediateAlertItem], set[str], int]:
     preds = classifier.predict_records(records, windows, batch_size=cfg.model.batch_size)
     immediate_alerts: list[ImmediateAlertItem] = []
@@ -72,8 +71,8 @@ def _process_chunk(
     day_label_counts: dict[str, Counter[str]] = defaultdict(Counter)
     day_ip_label: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
     day_incidents: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    day_alert_seq: dict[str, int] = {}
 
-    alert_seq = alert_seq_start
     for rec, win, pred in zip(records, windows, preds, strict=True):
         day = _day_from_ts(rec.timestamp)
         touched_days.add(day)
@@ -95,9 +94,11 @@ def _process_chunk(
                 now_ts=ev_ts,
                 cooldown_seconds=cfg.state.alert_cooldown_seconds,
             ):
-                alert_seq += 1
+                if day not in day_alert_seq:
+                    day_alert_seq[day] = store.get_daily_alert_count(day)
+                day_alert_seq[day] += 1
                 alert = build_immediate_alert(
-                    alert_id=f"{day}-{alert_seq:04d}",
+                    alert_id=f"{day}-{day_alert_seq[day]:04d}",
                     record=rec,
                     window=win,
                     pred=pred,
@@ -211,7 +212,6 @@ def run_poll(
                         cfg=cfg,
                         profile=profile,
                         store=store,
-                        alert_seq_start=len(all_alerts),
                     )
                     all_alerts.extend(alerts)
                     touched_days.update(days)
@@ -231,7 +231,6 @@ def run_poll(
                     cfg=cfg,
                     profile=profile,
                     store=store,
-                    alert_seq_start=len(all_alerts),
                 )
                 all_alerts.extend(alerts)
                 touched_days.update(days)

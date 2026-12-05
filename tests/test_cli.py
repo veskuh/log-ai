@@ -94,6 +94,9 @@ def test_run_poll_end_to_end_cooldown_partial_eof_and_logrotate(tmp_path: Path) 
     assert res2["new_lines_analyzed"] == 2
     assert res2["alert_count"] == 1  # /.env returning HTTP 200 escalated!
     assert res2["immediate_alerts"][0]["reason"] == "escalated_status_200"
+    # alert_id increments across separate runs on the same day (not reset to 0001)
+    assert res1["immediate_alerts"][0]["alert_id"] == "2026-11-20-0001"
+    assert res2["immediate_alerts"][0]["alert_id"] == "2026-11-20-0002"
 
     # Digest subcommand renders atomic report for 2026-11-20
     dig = run_digest(cfg, date_str="2026-11-20")
@@ -117,6 +120,39 @@ def test_run_poll_enforces_spike_cap_and_resumes_cleanly(tmp_path: Path) -> None
     r2 = run_poll(cfg, no_pull=True, classifier=clf)
     assert r1["new_lines_analyzed"] == 3
     assert r2["new_lines_analyzed"] == 2
+
+
+def test_rotated_file_exceeding_max_lines_per_run_resumes_without_rereading(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path, max_lines=2, checkpoint=2)
+    cache = cfg.pull.local_cache_dir
+    cache.mkdir(parents=True)
+    active = cache / "access.log"
+    rotated = cache / "access.log.1"
+
+    # Write 1 line and checkpoint, then append 4 more lines, rotate -> .1, and write 1 active line
+    active.write_text(
+        '192.0.2.1 - - [20/Nov/2026:10:00:00 +0000] "GET /blog/0 HTTP/1.1" 200 100 "-" "Mozilla"\n',
+        encoding="utf-8",
+    )
+    clf = _StubClassifier()
+    assert run_poll(cfg, no_pull=True, classifier=clf)["new_lines_analyzed"] == 1
+
+    with active.open("a", encoding="utf-8") as fh:
+        for i in range(1, 5):
+            fh.write(
+                f'192.0.2.1 - - [20/Nov/2026:10:00:0{i} +0000] "GET /blog/{i} HTTP/1.1" 200 100 "-" "Mozilla"\n'
+            )
+    active.rename(rotated)
+    active.write_text(
+        '192.0.2.1 - - [20/Nov/2026:10:01:00 +0000] "GET /blog/new HTTP/1.1" 200 100 "-" "Mozilla"\n',
+        encoding="utf-8",
+    )
+
+    # 4 unread lines in .1 + 1 in active = 5 lines drained across 3 runs (2 + 2 + 1), zero duplicates
+    assert run_poll(cfg, no_pull=True, classifier=clf)["new_lines_analyzed"] == 2
+    assert run_poll(cfg, no_pull=True, classifier=clf)["new_lines_analyzed"] == 2
+    assert run_poll(cfg, no_pull=True, classifier=clf)["new_lines_analyzed"] == 1
+    assert run_poll(cfg, no_pull=True, classifier=clf)["new_lines_analyzed"] == 0
 
 
 def test_score_file_and_cli_version(tmp_path: Path, capsys) -> None:
