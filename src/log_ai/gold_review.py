@@ -18,8 +18,16 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from log_ai import ATTACK_CLASSES
+from log_ai import ATTACK_CLASSES, IMMEDIATE_ALERT_CLASSES
 from log_ai.dataset import finalize_gold_dataset
+
+_RESET = "\033[0m"
+_BOLD = "\033[1m"
+_DIM = "\033[2m"
+_RED = "\033[31m"
+_GREEN = "\033[32m"
+_YELLOW = "\033[33m"
+_CYAN = "\033[36m"
 
 LABEL_DESCRIPTIONS: dict[str, str] = {
     "benign": "Normal site/RSS/WebDAV traffic, search bots, harmless 404s, isolated RSS 401/500",
@@ -32,10 +40,47 @@ LABEL_DESCRIPTIONS: dict[str, str] = {
     "auth_bruteforce_abuse": "Sustained 401/403 bursts (auth_err >= 5) against login, RSS, or WebDAV",
 }
 
-LABEL_MENU = "\n".join(
-    f"  [{i}] {lbl:<22} — {LABEL_DESCRIPTIONS[lbl]}"
-    for i, lbl in enumerate(ATTACK_CLASSES)
-)
+
+def _use_color() -> bool:
+    return sys.stdout.isatty() and "NO_COLOR" not in os.environ
+
+
+def _paint(text: str, code: str, *, color: bool) -> str:
+    return f"{code}{text}{_RESET}" if color else text
+
+
+def _color_label(label: str, *, color: bool) -> str:
+    if label == "benign":
+        return _paint(label, _GREEN, color=color)
+    if label in IMMEDIATE_ALERT_CLASSES:
+        return _paint(label, _BOLD + _RED, color=color)
+    return _paint(label, _YELLOW, color=color)
+
+
+def _color_status(status: int, *, color: bool) -> str:
+    s = str(status)
+    if 200 <= status < 300:
+        return _paint(s, _GREEN, color=color)
+    if 300 <= status < 400:
+        return _paint(s, _CYAN, color=color)
+    if 400 <= status < 500:
+        return _paint(s, _YELLOW, color=color)
+    if status >= 500:
+        return _paint(s, _BOLD + _RED, color=color)
+    return s
+
+
+def format_label_menu(*, color: bool) -> str:
+    lines: list[str] = []
+    for i, lbl in enumerate(ATTACK_CLASSES):
+        idx_s = _paint(f"[{i}]", _BOLD + _CYAN, color=color)
+        lbl_s = _color_label(f"{lbl:<22}", color=color)
+        desc_s = _paint(LABEL_DESCRIPTIONS[lbl], _DIM, color=color)
+        lines.append(f"  {idx_s} {lbl_s} — {desc_s}")
+    return "\n".join(lines)
+
+
+LABEL_MENU = format_label_menu(color=False)
 
 
 def load_audit_items(audit_path: Path) -> list[dict[str, Any]]:
@@ -113,8 +158,11 @@ def interactive_review(
     *,
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
+    color: bool | None = None,
 ) -> dict[str, Any]:
     """Run resumable grouped-template interactive review over pending Gold candidates."""
+    use_color = _use_color() if color is None else color
+    menu = format_label_menu(color=use_color)
     items = load_audit_items(audit_path)
     groups = group_pending_indices(items)
     if not groups:
@@ -122,7 +170,7 @@ def interactive_review(
         return compute_audit_status(items)
 
     output_fn(f"Loaded {len(items)} records ({len(groups)} pending unique groups).")
-    output_fn("Labels:\n" + LABEL_MENU)
+    output_fn("Labels:\n" + menu)
     output_fn(
         "Commands: [0-7] assign label | [a] accept silver | [i] inspect items individually | "
         "[?] show legend | [s] skip | [q] save & quit\n"
@@ -133,22 +181,28 @@ def interactive_review(
         win_reqs = [int(items[idx].get("win_reqs", 1)) for idx in indices]
         win_auth = [int(items[idx].get("win_auth_err", 0)) for idx in indices]
 
-        output_fn("=" * 72)
-        output_fn(
-            f"Group {g_num}/{len(groups)} | n={len(indices)} | "
-            f"HTTP {method} {status} | silver={silver}"
+        header_line = (
+            f"{_paint(f'Group {g_num}/{len(groups)}', _BOLD + _CYAN, color=use_color)} | "
+            f"{_paint(f'n={len(indices)}', _BOLD, color=use_color)} | "
+            f"HTTP {_paint(method, _BOLD, color=use_color)} {_color_status(status, color=use_color)} | "
+            f"silver={_color_label(silver, color=use_color)}"
         )
-        output_fn(f"  Target: {target}")
-        output_fn(f"  UA:     {ua}")
+        auth_range = f"[{min(win_auth)}..{max(win_auth)}]"
+        if max(win_auth) >= 5:
+            auth_range = _paint(auth_range, _BOLD + _RED, color=use_color)
+
+        output_fn(_paint("=" * 72, _DIM, color=use_color))
+        output_fn(header_line)
+        output_fn(f"  Target: {_paint(target, _BOLD, color=use_color)}")
+        output_fn(f"  UA:     {_paint(ua, _DIM, color=use_color)}")
         output_fn(
-            f"  Win60s: reqs=[{min(win_reqs)}..{max(win_reqs)}], "
-            f"auth_err=[{min(win_auth)}..{max(win_auth)}]"
+            f"  Win60s: reqs=[{min(win_reqs)}..{max(win_reqs)}], auth_err={auth_range}"
         )
 
         while True:
             ans = input_fn("Choice [0-7 / a / i / ? / s / q]: ").strip().lower()
             if ans in ("?", "h", "help"):
-                output_fn("Labels:\n" + LABEL_MENU)
+                output_fn("Labels:\n" + menu)
                 continue
             if ans == "q":
                 save_audit_items_atomic(audit_path, items)
