@@ -18,6 +18,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Lightweight extra for inference-vps when using model.backend: "tfidf" (no PyTorch)
+tfidf = [
+    "joblib>=1.4",
+    "scikit-learn>=1.5",
+]
 train = [
     "accelerate>=1.0",
     "datasets>=3.0",

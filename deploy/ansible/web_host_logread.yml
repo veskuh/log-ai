@@ -1,0 +1,68 @@
+---
+# Generic Ansible reference playbook for `web-host`.
+# Creates a dedicated, read-only `logread` SSH account locked to `inference-vps`
+# and restricted to `/var/log/nginx` via `rrsync -ro`.
+#
+# Override variables in your private Ansible inventory / group_vars (never commit real IPs or keys).
+
+- name: Configure restricted read-only Nginx log pull account on web-host
+  hosts: web_host
+  become: true
+  vars:
+    logread_user: "logread"
+    nginx_log_dir: "/var/log/nginx"
+    inference_vps_ip: "198.51.100.20"  # Replace in private inventory
+    logread_ssh_pubkey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyPlaceholder log-ai-pull@inference-vps"
+    rrsync_path: "/usr/bin/rrsync"
+
+  tasks:
+    - name: Ensure rsync and acl packages are installed
+      ansible.builtin.package:
+        name:
+          - rsync
+          - acl
+        state: present
+
+    - name: Create dedicated unprivileged logread user
+      ansible.builtin.user:
+        name: "{{ logread_user }}"
+        system: true
+        shell: /bin/sh
+        create_home: true
+        password_lock: true
+        state: present
+
+    - name: Grant read-only POSIX ACL on Nginx log directory (current and default)
+      ansible.posix.acl:
+        path: "{{ nginx_log_dir }}"
+        entity: "{{ logread_user }}"
+        etype: user
+        permissions: "rX"
+        default: "{{ item }}"
+        state: present
+      loop:
+        - false
+        - true
+
+    - name: Grant read-only POSIX ACL on existing Nginx access logs
+      ansible.builtin.command:
+        cmd: "setfacl -m u:{{ logread_user }}:r {{ nginx_log_dir }}/access.log"
+      changed_when: false
+      failed_when: false
+
+    - name: Ensure logread .ssh directory exists with strict permissions
+      ansible.builtin.file:
+        path: "/home/{{ logread_user }}/.ssh"
+        state: directory
+        owner: "{{ logread_user }}"
+        group: "{{ logread_user }}"
+        mode: "0700"
+
+    - name: Install IP-locked, ForceCommand-restricted authorized_keys entry
+      ansible.posix.authorized_key:
+        user: "{{ logread_user }}"
+        key: "{{ logread_ssh_pubkey }}"
+        key_options: >-
+          from="{{ inference_vps_ip }}",command="{{ rrsync_path }} -ro {{ nginx_log_dir }}",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty
+        exclusive: true
+        state: present

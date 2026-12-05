@@ -25,7 +25,7 @@ from log_ai.train_baseline import train_and_evaluate_baseline
 def test_load_example_config_yaml() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     cfg = load_app_config(repo_root / "deploy" / "config.example.yaml")
-    assert cfg.model.backend == "onnx"
+    assert cfg.model.backend == "tfidf"
     assert cfg.model.onnx_threads == 2
     assert cfg.model.batch_size == 16
     assert cfg.model.max_lines_per_run == 5000

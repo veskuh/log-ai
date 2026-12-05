@@ -1,0 +1,16 @@
+# Example Hermes scheduled cron definitions for log-ai on inference-vps.
+# Copy into your Hermes profile cron configuration and adjust schedules as needed.
+
+jobs:
+  - name: "log-ai-poll"
+    schedule: "*/15 * * * *"
+    skill: "log-ai-nginx-monitor"
+    command: "/opt/hermes/data/log-ai/.venv/bin/log-ai run --config /opt/hermes/data/log-ai/config.yaml"
+    on_immediate_alerts: "relay_verbatim_no_preview"
+    silent_when_empty: true
+
+  - name: "log-ai-daily-digest"
+    schedule: "0 8 * * *"
+    skill: "log-ai-nginx-monitor"
+    command: "/opt/hermes/data/log-ai/.venv/bin/log-ai digest --config /opt/hermes/data/log-ai/config.yaml --date yesterday"
+    post_aggregate_summary: true

@@ -1,0 +1,115 @@
+---
+# Generic Ansible reference playbook for `inference-vps`.
+# Deploys log-ai runtime directories (strictly keeping secrets/state/models outside
+# Syncthing workspace mounts), builds the minimal Python venv (no PyTorch), and
+# optionally installs a resource-capped host systemd timer fallback.
+
+- name: Configure log-ai inference runtime on inference-vps
+  hosts: inference_vps
+  become: true
+  vars:
+    log_ai_uid: 10000
+    log_ai_gid: 10000
+    log_ai_root: "/opt/hermes/data/log-ai"
+    log_ai_reports_dir: "/opt/hermes/data/workspace/log-ai/reports"
+    log_ai_repo_url: "https://github.com/example/log-ai.git"  # Replace in private inventory
+    log_ai_version: "main"
+    python_bin: "/usr/bin/python3"
+    # Set true if the hermes-agent container lacks ssh/rsync or compatible glibc
+    enable_host_systemd_timer: false
+
+  tasks:
+    - name: Ensure git, rsync, openssh-client, and Python venv support are installed
+      ansible.builtin.package:
+        name:
+          - git
+          - rsync
+          - openssh-clients
+          - python3
+        state: present
+
+    - name: Create private non-synced log-ai directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ log_ai_uid }}"
+        group: "{{ log_ai_gid }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ log_ai_root }}", mode: "0750" }
+        - { path: "{{ log_ai_root }}/ssh", mode: "0700" }
+        - { path: "{{ log_ai_root }}/models", mode: "0750" }
+        - { path: "{{ log_ai_root }}/models/baseline", mode: "0750" }
+        - { path: "{{ log_ai_root }}/models/current", mode: "0750" }
+        - { path: "{{ log_ai_root }}/logs_cache", mode: "0750" }
+        - { path: "{{ log_ai_reports_dir }}", mode: "0755" }
+
+    - name: Clone or update log-ai source repository
+      ansible.builtin.git:
+        repo: "{{ log_ai_repo_url }}"
+        dest: "{{ log_ai_root }}/repo"
+        version: "{{ log_ai_version }}"
+        update: true
+
+    - name: Ensure ownership on cloned repository
+      ansible.builtin.file:
+        path: "{{ log_ai_root }}/repo"
+        owner: "{{ log_ai_uid }}"
+        group: "{{ log_ai_gid }}"
+        recurse: true
+
+    - name: Install minimal runtime dependencies (ONNX + TF-IDF, zero PyTorch)
+      ansible.builtin.pip:
+        name: "{{ log_ai_root }}/repo[tfidf]"
+        editable: true
+        virtualenv: "{{ log_ai_root }}/.venv"
+        virtualenv_command: "{{ python_bin }} -m venv"
+
+    - name: Install optional resource-capped host systemd service (fallback if container lacks ssh/rsync)
+      when: enable_host_systemd_timer | bool
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/log-ai-poll.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=log-ai periodic Nginx log analysis batch job
+          After=network-online.target
+
+          [Service]
+          Type=oneshot
+          User={{ log_ai_uid }}
+          Group={{ log_ai_gid }}
+          WorkingDirectory={{ log_ai_root }}
+          Environment=OMP_NUM_THREADS=2
+          ExecStart={{ log_ai_root }}/.venv/bin/log-ai run --config {{ log_ai_root }}/config.yaml
+          MemoryHigh=350M
+          MemoryMax=512M
+          CPUQuota=100%
+          PrivateTmp=true
+          NoNewPrivileges=true
+
+    - name: Install optional host systemd timer (every 15 minutes)
+      when: enable_host_systemd_timer | bool
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/log-ai-poll.timer
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Run log-ai Nginx poll every 15 minutes
+
+          [Timer]
+          OnBootSec=2min
+          OnUnitActiveSec=15min
+          AccuracySec=30s
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+
+    - name: Enable and start optional host systemd timer
+      when: enable_host_systemd_timer | bool
+      ansible.builtin.systemd:
+        name: log-ai-poll.timer
+        enabled: true
+        state: started
+        daemon_reload: true
