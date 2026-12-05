@@ -21,7 +21,21 @@ from typing import Any
 from log_ai import ATTACK_CLASSES
 from log_ai.dataset import finalize_gold_dataset
 
-LABEL_MENU = "\n".join(f"  [{i}] {lbl}" for i, lbl in enumerate(ATTACK_CLASSES))
+LABEL_DESCRIPTIONS: dict[str, str] = {
+    "benign": "Normal site/RSS/WebDAV traffic, search bots, harmless 404s, isolated RSS 401/500",
+    "recon_scanner": "Internet scanners (Censys/zgrab/Nikto), 405/413 root probes, 404 dir sweeps",
+    "secret_cms_probe": "Secrets & CMS probes (/.env, /.git, /wp-*, .php, /backup, /admin, even on 301)",
+    "protocol_abuse": "Binary/non-HTTP garbage (RDP/TLS/SSH/Gh0st, PRI HTTP/2, malformed/unparseable)",
+    "open_proxy_ssrf": "CONNECT tunnels, external http:// proxy targets, cloud metadata/gopher/file SSRF",
+    "path_traversal_rce": "Path traversal (../, %2e%2e, /etc/passwd), /cgi-bin/ exploits, Shellshock, webshells",
+    "injection_sqli_xss": "SQLi (UNION/OR 1=1/SLEEP), XSS (<script>/<svg), SSTI ({{7*7}}), Log4Shell (jndi:)",
+    "auth_bruteforce_abuse": "Sustained 401/403 bursts (auth_err >= 5) against login, RSS, or WebDAV",
+}
+
+LABEL_MENU = "\n".join(
+    f"  [{i}] {lbl:<22} — {LABEL_DESCRIPTIONS[lbl]}"
+    for i, lbl in enumerate(ATTACK_CLASSES)
+)
 
 
 def load_audit_items(audit_path: Path) -> list[dict[str, Any]]:
@@ -109,7 +123,10 @@ def interactive_review(
 
     output_fn(f"Loaded {len(items)} records ({len(groups)} pending unique groups).")
     output_fn("Labels:\n" + LABEL_MENU)
-    output_fn("Commands: [0-7] assign label | [a] accept silver | [i] inspect items individually | [s] skip | [q] save & quit\n")
+    output_fn(
+        "Commands: [0-7] assign label | [a] accept silver | [i] inspect items individually | "
+        "[?] show legend | [s] skip | [q] save & quit\n"
+    )
 
     for g_num, (key, indices) in enumerate(groups, start=1):
         method, status, target, ua, silver = key
@@ -129,7 +146,10 @@ def interactive_review(
         )
 
         while True:
-            ans = input_fn("Choice [0-7 / a / i / s / q]: ").strip().lower()
+            ans = input_fn("Choice [0-7 / a / i / ? / s / q]: ").strip().lower()
+            if ans in ("?", "h", "help"):
+                output_fn("Labels:\n" + LABEL_MENU)
+                continue
             if ans == "q":
                 save_audit_items_atomic(audit_path, items)
                 output_fn("Saved progress.")
