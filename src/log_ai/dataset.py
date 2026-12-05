@@ -98,6 +98,7 @@ class DatasetBuildConfig:
     syn_test_per_spec: int = 15
     syn_test_sessions_per_type: int = 12
     syn_padding_repeats: int = 8
+    overwrite_gold_audit: bool = False
     seed: int = 42
 
 
@@ -493,9 +494,10 @@ def build_datasets(config: DatasetBuildConfig) -> dict[str, Any]:
     )
 
     gold_jsonl_path = config.output_dir / "gold_audit_candidates.jsonl"
-    with gold_jsonl_path.open("w", encoding="utf-8") as fh:
-        for item in gold_candidates:
-            fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+    if config.overwrite_gold_audit or not gold_jsonl_path.exists():
+        with gold_jsonl_path.open("w", encoding="utf-8") as fh:
+            for item in gold_candidates:
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
 
     summary: dict[str, Any] = {
         "total_real_lines_parsed": len(enriched),

@@ -32,7 +32,7 @@ from log_ai.reporter import (
     should_escalate_immediate,
     write_daily_digest_atomic,
 )
-from log_ai.site_profile import load_site_profile
+from log_ai.site_profile import SiteProfile, load_site_profile
 from log_ai.state import StateStore
 
 
@@ -58,6 +58,7 @@ def _process_chunk(
     windows: list[WindowFeatures],
     classifier: LogClassifier,
     cfg: AppConfig,
+    profile: SiteProfile,
     store: StateStore,
     alert_seq_start: int,
 ) -> tuple[list[ImmediateAlertItem], set[str], int]:
@@ -85,7 +86,7 @@ def _process_chunk(
             digest_events += 1
             day_ip_label[day][(rec.ip, pred.label)] += 1
 
-        escalate, reason = should_escalate_immediate(rec, pred, cfg.reporting)
+        escalate, reason = should_escalate_immediate(rec, pred, cfg.reporting, profile=profile)
         if escalate:
             ev_ts = rec.timestamp if rec.timestamp is not None else time.time()
             if store.should_alert(
@@ -208,6 +209,7 @@ def run_poll(
                         windows=chunk_windows,
                         classifier=clf,
                         cfg=cfg,
+                        profile=profile,
                         store=store,
                         alert_seq_start=len(all_alerts),
                     )
@@ -227,6 +229,7 @@ def run_poll(
                     windows=chunk_windows,
                     classifier=clf,
                     cfg=cfg,
+                    profile=profile,
                     store=store,
                     alert_seq_start=len(all_alerts),
                 )
@@ -313,7 +316,7 @@ def run_score_file(
     counts = Counter(p.label for p in preds)
     alerts: list[ImmediateAlertItem] = []
     for idx, (rec, win, pred) in enumerate(zip(records, windows, preds, strict=True), start=1):
-        esc, reason = should_escalate_immediate(rec, pred, cfg.reporting)
+        esc, reason = should_escalate_immediate(rec, pred, cfg.reporting, profile=profile)
         if esc:
             alerts.append(
                 build_immediate_alert(

@@ -15,6 +15,7 @@ from log_ai.reporter import (
     should_escalate_immediate,
     write_daily_digest_atomic,
 )
+from log_ai.site_profile import SiteProfile
 from log_ai.state import DailySummary
 
 
@@ -43,6 +44,7 @@ def test_severity_routing_escalates_high_sev_and_200_500_but_ignores_scanner_hom
     rec_probe_404 = parse_access_line('192.0.2.2 - - [20/Nov/2026:00:00:00 +0000] "GET /.env HTTP/1.1" 404 100 "-" "curl"')
     rec_probe_200 = parse_access_line('192.0.2.2 - - [20/Nov/2026:00:00:00 +0000] "GET /.env HTTP/1.1" 200 500 "-" "curl"')
     rec_scan_home = parse_access_line('192.0.2.3 - - [20/Nov/2026:00:00:00 +0000] "GET / HTTP/1.1" 200 1000 "-" "CensysInspect/1.1"')
+    rec_scan_css = parse_access_line('192.0.2.3 - - [20/Nov/2026:00:00:00 +0000] "GET /css/main.css HTTP/1.1" 200 1000 "-" "CensysInspect/1.1"')
 
     p_rce = Prediction("path_traversal_rce", 0.98, "path_traversal_rce", 0.98, "")
     p_probe = Prediction("secret_cms_probe", 0.95, "secret_cms_probe", 0.95, "")
@@ -52,6 +54,7 @@ def test_severity_routing_escalates_high_sev_and_200_500_but_ignores_scanner_hom
     assert should_escalate_immediate(rec_probe_404, p_probe, rep_cfg) == (False, "")
     assert should_escalate_immediate(rec_probe_200, p_probe, rep_cfg) == (True, "escalated_status_200")
     assert should_escalate_immediate(rec_scan_home, p_scan, rep_cfg) == (False, "")
+    assert should_escalate_immediate(rec_scan_css, p_scan, rep_cfg, profile=SiteProfile()) == (False, "")
 
 
 def test_deterministic_telegram_alert_and_strict_json_envelope() -> None:

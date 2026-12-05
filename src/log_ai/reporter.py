@@ -21,6 +21,7 @@ from log_ai.config import ReportingConfig
 from log_ai.features import WindowFeatures
 from log_ai.infer import Prediction
 from log_ai.parser import ParsedAccessRecord
+from log_ai.site_profile import SiteProfile
 from log_ai.state import DailySummary
 
 _SENSITIVE_PARAM_RE = re.compile(
@@ -120,6 +121,8 @@ def should_escalate_immediate(
     record: ParsedAccessRecord,
     pred: Prediction,
     rep_cfg: ReportingConfig,
+    *,
+    profile: SiteProfile | None = None,
 ) -> tuple[bool, str]:
     """Return (is_immediate, reason) according to configured severity routing rules."""
     if pred.label == "benign":
@@ -127,12 +130,12 @@ def should_escalate_immediate(
     if pred.label in rep_cfg.immediate_classes:
         return True, "high_severity_class"
     if record.status in rep_cfg.escalate_on_statuses:
-        if (
-            pred.label == "recon_scanner"
-            and record.status == 200
-            and record.path in rep_cfg.static_200_ignore_paths
-        ):
-            return False, ""
+        if pred.label == "recon_scanner" and record.status == 200:
+            is_static = record.path in rep_cfg.static_200_ignore_paths or (
+                profile is not None and profile.is_static_benign_path(record.path)
+            )
+            if is_static:
+                return False, ""
         return True, f"escalated_status_{record.status}"
     return False, ""
 

@@ -104,5 +104,8 @@ def test_train_padded_examples_include_benign_long_urls_and_stay_disjoint_from_t
     train_pad = generate_train_padded_examples(repeats=2, seed=5)
     test_pad = generate_adversarial_padding_examples(repeats=2, seed=7)
     assert {ex.family for ex in train_pad}.isdisjoint({ex.family for ex in test_pad})
+    benign_cnt = sum(1 for ex in train_pad if ex.label == "benign")
+    attack_cnt = sum(1 for ex in train_pad if ex.label != "benign")
+    assert benign_cnt == attack_cnt  # Balanced 1:1 benign vs attack padded ratio
     assert any(ex.label == "benign" and "trunc=1" in format_model_input(ex.record, ex.window) for ex in train_pad)
     assert any("mid_sig=1" in format_model_input(ex.record, ex.window) for ex in train_pad)

@@ -802,23 +802,44 @@ def generate_train_padded_examples(
             )
         )
 
-        # 6. Hard-negative BENIGN long URLs & long UA (trunc=1, mid_sig=0 -> benign!)
-        cur_epoch += 5.0
-        t6 = f"{rss_root}/reader/api/0/stream/items/ids?n=1000&output=json&c={pad_tok[:500]}&page={idx}"
-        ua6 = f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7; {pad_tok[:300]}) Chrome/145.0.0.0"
-        r6 = parse_access_line(
-            _render_access_line(
-                ip=ip, epoch=cur_epoch, method="GET", target=t6, status=200,
-                bytes_sent=18000, referrer="-", ua=ua6,
-            ).rstrip(b"\n"),
-            profile=site,
+        # 6-10. Balanced hard-negative BENIGN long URLs, RSS/static pages & long UAs (trunc=1, mid_sig=0 -> benign!)
+        benign_variants = (
+            (
+                f"{rss_root}/reader/api/0/stream/items/ids?n=1000&output=json&c={pad_tok[:500]}&page={idx}",
+                f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7; {pad_tok[:300]}) Chrome/145.0.0.0",
+            ),
+            (
+                f"/blog/{pad_tok[:450]}/?utm_source=feed&page={idx}",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0",
+            ),
+            (
+                f"/index.xml?cache={pad_tok[:420]}",
+                "Mozilla/5.0 (compatible; FeedReader/2.3; +https://example.com/reader)",
+            ),
+            (
+                f"/tags/{pad_tok[:420]}/",
+                f"Mozilla/5.0 (X11; Linux x86_64; {pad_tok[:320]}) AppleWebKit/537.36 Chrome/144.0.0.0",
+            ),
+            (
+                f"/photos/{pad_tok[:400]}.jpg",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/145.0.0.0",
+            ),
         )
-        examples.append(
-            SyntheticExample(
-                r6, WindowFeatures(1, 0.0, 0, 1), "benign",
-                "syn_pad_train:benign_long_url", "request",
+        for b_target, b_ua in benign_variants:
+            cur_epoch += 3.0
+            r_b = parse_access_line(
+                _render_access_line(
+                    ip=ip, epoch=cur_epoch, method="GET", target=b_target, status=200,
+                    bytes_sent=18000, referrer="-", ua=b_ua,
+                ).rstrip(b"\n"),
+                profile=site,
             )
-        )
+            examples.append(
+                SyntheticExample(
+                    r_b, WindowFeatures(1, 0.0, 0, 1), "benign",
+                    "syn_pad_train:benign_long_url", "request",
+                )
+            )
 
     return examples
 
