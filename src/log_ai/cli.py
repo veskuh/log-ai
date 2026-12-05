@@ -23,6 +23,7 @@ from log_ai import __version__
 from log_ai.classifier import LogClassifier, load_classifier
 from log_ai.config import AppConfig, load_app_config
 from log_ai.features import RollingWindowTracker, WindowFeatures
+from log_ai.notifier import send_telegram_alerts
 from log_ai.parser import ParsedAccessRecord, iter_log_file, parse_access_line
 from log_ai.puller import PullError, pull_logs
 from log_ai.reporter import (
@@ -360,6 +361,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run = sub.add_parser("run", help="Pull new log deltas, score batch, emit alert JSON.")
     p_run.add_argument("--config", type=Path, required=True)
     p_run.add_argument("--no-pull", action="store_true", help="Skip SSH/rsync pull (local replay).")
+    p_run.add_argument(
+        "--notify-telegram",
+        action="store_true",
+        help="Deliver immediate alerts directly via Telegram Bot API using env credentials.",
+    )
 
     p_dig = sub.add_parser("digest", help="Finalize daily Markdown digest and print summary JSON.")
     p_dig.add_argument("--config", type=Path, required=True)
@@ -383,6 +389,11 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_app_config(args.config)
         if args.command == "run":
             out = run_poll(cfg, no_pull=args.no_pull)
+            if args.notify_telegram:
+                delivery = send_telegram_alerts(out.get("immediate_alerts", []))
+                out["telegram_delivery"] = delivery.to_dict()
+                print(json.dumps(out, indent=2))
+                return 0 if delivery.failed == 0 else 1
         elif args.command == "digest":
             out = run_digest(cfg, date_str=args.date)
         elif args.command == "score-file":
