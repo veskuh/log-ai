@@ -121,7 +121,7 @@ def send_telegram_alerts(
     errors: list[str] = []
 
     for item in alerts:
-        text = str(item.get("telegram_text", "")).strip()
+        text = str(item.get("telegram_text") or item.get("text") or "").strip()
         alert_id = str(item.get("alert_id", "unknown"))
         if not text:
             failed += 1

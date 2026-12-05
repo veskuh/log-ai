@@ -390,7 +390,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "run":
             out = run_poll(cfg, no_pull=args.no_pull)
             if args.notify_telegram:
-                delivery = send_telegram_alerts(out.get("immediate_alerts", []))
+                delivery = send_telegram_alerts(out.get("telegram_messages", []))
                 out["telegram_delivery"] = delivery.to_dict()
                 print(json.dumps(out, indent=2))
                 return 0 if delivery.failed == 0 else 1

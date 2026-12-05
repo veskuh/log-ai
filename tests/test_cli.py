@@ -170,3 +170,45 @@ def test_score_file_and_cli_version(tmp_path: Path, capsys) -> None:
     captured = capsys.readouterr()
     assert captured.out.strip()
     assert json.loads(json.dumps(out))["status"] == "ok"
+
+
+def test_cli_run_notify_telegram_end_to_end(tmp_path: Path, monkeypatch, capsys) -> None:
+    """Exercise main(['run', ..., '--notify-telegram']) through real run_poll and send_telegram_alerts."""
+    cfg = _make_cfg(tmp_path)
+    cfg.pull.local_cache_dir.mkdir(parents=True)
+    (cfg.pull.local_cache_dir / "access.log").write_text(
+        '198.51.100.77 - - [20/Nov/2026:10:00:00 +0000] "GET /cgi-bin/.%2e/bin/sh HTTP/1.1" 400 150 "-" "curl/8.0"\n',
+        encoding="utf-8",
+    )
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text("site_profile_path: site_profile.yaml\n", encoding="utf-8")
+
+    monkeypatch.setattr("log_ai.cli.load_app_config", lambda p: cfg)
+    monkeypatch.setattr("log_ai.cli.load_classifier", lambda m: _StubClassifier())
+    monkeypatch.setenv("LOG_AI_TELEGRAM_BOT_TOKEN", "123456:TEST_TOKEN")
+    monkeypatch.setenv("LOG_AI_TELEGRAM_CHAT_ID", "424242")
+
+    posted: list[dict[str, object]] = []
+
+    def fake_post(url: str, payload: dict[str, object], timeout: float) -> tuple[int, str]:
+        posted.append(payload)
+        return 200, '{"ok": true}'
+
+    monkeypatch.setattr("log_ai.notifier._default_post_json", fake_post)
+    monkeypatch.setattr(
+        "log_ai.cli.send_telegram_alerts",
+        lambda alerts: __import__("log_ai.notifier", fromlist=["send_telegram_alerts"]).send_telegram_alerts(
+            alerts, post_fn=fake_post
+        ),
+    )
+
+    rc = main(["run", "--config", str(cfg_path), "--no-pull", "--notify-telegram"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["alert_count"] == 1
+    assert out["telegram_delivery"] == {"sent": 1, "failed": 0, "errors": []}
+    assert len(posted) == 1
+    assert posted[0]["disable_web_page_preview"] is True
+    assert "198.51.100.77" in str(posted[0]["text"])
+    assert "path_traversal_rce" in str(posted[0]["text"])

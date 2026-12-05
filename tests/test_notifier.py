@@ -76,7 +76,7 @@ def test_send_telegram_alerts_payload_and_truncation() -> None:
         timeout_seconds=10.0,
     )
     alerts = [
-        {"alert_id": "2026-06-01-0001", "telegram_text": "Alert from 198.51.100.10"},
+        {"alert_id": "2026-06-01-0001", "text": "Alert from 198.51.100.10"},
         {"alert_id": "2026-06-01-0002", "telegram_text": "A" * (MAX_TELEGRAM_TEXT_CHARS + 500)},
     ]
 
@@ -130,7 +130,14 @@ def test_cli_run_notify_telegram_flag(
             "schema_version": 1,
             "status": "ok",
             "immediate_alerts": [
-                {"alert_id": "2026-06-01-0001", "telegram_text": "High severity alert"}
+                {"alert_id": "2026-06-01-0001", "label": "path_traversal_rce"}
+            ],
+            "telegram_messages": [
+                {
+                    "alert_id": "2026-06-01-0001",
+                    "disable_web_page_preview": True,
+                    "text": "High severity alert",
+                }
             ],
         },
     )
