@@ -142,7 +142,7 @@ def compute_audit_status(items: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _parse_label_choice(choice: str, silver_label: str) -> str | None:
     c = choice.strip().lower()
-    if c == "a":
+    if c in ("", "a"):
         return silver_label
     if c.isdigit():
         idx = int(c)
@@ -172,7 +172,7 @@ def interactive_review(
     output_fn(f"Loaded {len(items)} records ({len(groups)} pending unique groups).")
     output_fn("Labels:\n" + menu)
     output_fn(
-        "Commands: [0-7] assign label | [a] accept silver | [i] inspect items individually | "
+        "Commands: [Enter/a] accept silver | [0-7] assign label | [i] inspect items individually | "
         "[?] show legend | [s] skip | [q] save & quit\n"
     )
 
@@ -200,7 +200,7 @@ def interactive_review(
         )
 
         while True:
-            ans = input_fn("Choice [0-7 / a / i / ? / s / q]: ").strip().lower()
+            ans = input_fn("Choice [Enter=accept / 0-7 / i / ? / s / q]: ").strip().lower()
             if ans in ("?", "h", "help"):
                 output_fn("Labels:\n" + menu)
                 continue
@@ -220,7 +220,7 @@ def interactive_review(
                         f"err_rate={it.get('win_err_rate')} silver={it.get('silver_label')}"
                     )
                     while True:
-                        sub_ans = input_fn("    Label [0-7 / a / s / q]: ").strip().lower()
+                        sub_ans = input_fn("    Label [Enter=accept / 0-7 / s / q]: ").strip().lower()
                         if sub_ans == "q":
                             quit_requested = True
                             break

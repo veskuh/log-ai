@@ -76,8 +76,8 @@ def test_grouped_review_and_finalize_roundtrip(tmp_path: Path) -> None:
     assert len(groups[0][1]) == 2
     assert len(groups[1][1]) == 1
 
-    # Accept silver ("a") for group 1 (/.env), override group 2 (/blog/) to benign ("0")
-    answers = iter(["a", "0"])
+    # Press Enter ("") to accept silver for group 1 (/.env), override group 2 (/blog/) to benign ("0")
+    answers = iter(["", "0"])
     status = interactive_review(audit_path, input_fn=lambda _p: next(answers), output_fn=lambda _s: None)
     assert status["reviewed"] == 3
     assert status["pending"] == 0
