@@ -26,7 +26,7 @@ These anonymized Ansible reference playbooks configure:
    # Optional: also stage the ONNX bundle for Phase 5 challenger swap
    rsync -avz models/current/ inference-vps:/opt/hermes/data/log-ai/models/current/
    ```
-4. **Verify end-to-end manually** before enabling the Hermes schedule:
+4. **Verify end-to-end manually** before enabling the Hermes schedule (and re-test once after a `logrotate` cycle, since `create 0640` can mask default POSIX ACLs on newly rotated files depending on distro defaults — if needed, add `setfacl -m u:logread:r /var/log/nginx/access.log` to nginx's `logrotate` `postrotate` block or grant group read):
    ```bash
    /opt/hermes/data/log-ai/.venv/bin/log-ai run --config /opt/hermes/data/log-ai/config.yaml
    /opt/hermes/data/log-ai/.venv/bin/log-ai digest --config /opt/hermes/data/log-ai/config.yaml --date today

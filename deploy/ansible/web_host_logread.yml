@@ -44,9 +44,14 @@
         - false
         - true
 
-    - name: Grant read-only POSIX ACL on existing Nginx access logs
+    - name: Grant read-only POSIX ACL on existing Nginx access logs (active and .1 rotated)
+      # Note: depending on distro logrotate `create 0640` settings, newly rotated files may
+      # mask default ACLs — verify rsync after a rotation (or add a postrotate setfacl / group read).
       ansible.builtin.command:
-        cmd: "setfacl -m u:{{ logread_user }}:r {{ nginx_log_dir }}/access.log"
+        cmd: "setfacl -m u:{{ logread_user }}:r {{ nginx_log_dir }}/{{ item }}"
+      loop:
+        - access.log
+        - access.log.1
       changed_when: false
       failed_when: false
 

@@ -19,7 +19,19 @@
     enable_host_systemd_timer: false
 
   tasks:
-    - name: Ensure git, rsync, openssh-client, and Python venv support are installed
+    - name: Ensure git, rsync, SSH client, and Python venv support are installed (Debian/Ubuntu)
+      when: ansible_facts['os_family'] == 'Debian'
+      ansible.builtin.package:
+        name:
+          - git
+          - rsync
+          - openssh-client
+          - python3
+          - python3-venv
+        state: present
+
+    - name: Ensure git, rsync, SSH client, and Python are installed (SUSE/RHEL/other)
+      when: ansible_facts['os_family'] != 'Debian'
       ansible.builtin.package:
         name:
           - git
