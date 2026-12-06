@@ -157,3 +157,26 @@ def test_cli_run_notify_telegram_flag(
     assert len(sent_batches) == 1
     out = json.loads(capsys.readouterr().out)
     assert out["telegram_delivery"] == {"sent": 1, "failed": 0, "errors": []}
+
+
+def test_cli_ping_telegram(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sent_batches: list[list[dict[str, Any]]] = []
+
+    def fake_send(alerts: list[dict[str, Any]]) -> Any:
+        sent_batches.append(list(alerts))
+        from log_ai.notifier import TelegramDispatchResult
+
+        return TelegramDispatchResult(sent=len(alerts), failed=0, errors=())
+
+    monkeypatch.setattr("log_ai.cli.send_telegram_alerts", fake_send)
+
+    rc = main(["ping-telegram"])
+    assert rc == 0
+    assert len(sent_batches) == 1
+    assert sent_batches[0][0]["alert_id"] == "ping"
+    assert "[log-ai PING]" in sent_batches[0][0]["text"]
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "ok"
+    assert out["telegram_delivery"] == {"sent": 1, "failed": 0, "errors": []}

@@ -509,6 +509,23 @@ def main(argv: list[str] | None = None) -> int:
         help="Open generated HTML dashboard in default browser.",
     )
 
+    p_ping = sub.add_parser(
+        "ping-telegram",
+        help="Send a synthetic test ping through the Telegram delivery chain.",
+    )
+    p_ping.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Optional config.yaml path to include the configured backend in the ping.",
+    )
+    p_ping.add_argument(
+        "--message",
+        type=str,
+        default=None,
+        help="Optional custom ping text.",
+    )
+
     args = parser.parse_args(argv)
     if args.version:
         print(__version__)
@@ -535,6 +552,25 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(json.dumps(status, indent=2))
             return 0
+
+        if args.command == "ping-telegram":
+            now_utc = datetime.now(tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+            backend_suffix = ""
+            if args.config is not None:
+                cfg = load_app_config(args.config)
+                backend_suffix = f" | Backend: {cfg.model.backend}"
+            text = args.message or (
+                f"[log-ai PING] Telegram delivery check OK\n"
+                f"Time: {now_utc}{backend_suffix}"
+            )
+            delivery = send_telegram_alerts([{"alert_id": "ping", "text": text}])
+            out = {
+                "schema_version": 1,
+                "status": "ok" if delivery.failed == 0 else "error",
+                "telegram_delivery": delivery.to_dict(),
+            }
+            print(json.dumps(out, indent=2))
+            return 0 if delivery.failed == 0 else 1
 
         cfg = load_app_config(args.config)
         if args.command == "run":
