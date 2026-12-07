@@ -27,6 +27,12 @@ from log_ai import __version__
 from log_ai.classifier import LogClassifier, load_classifier
 from log_ai.config import AppConfig, load_app_config
 from log_ai.features import RollingWindowTracker, WindowFeatures
+from log_ai.feedback import (
+    ScoredLineRow,
+    format_scored_lines_text,
+    import_corrections_tsv,
+    write_review_tsv,
+)
 from log_ai.notifier import send_telegram_alerts
 from log_ai.parser import ParsedAccessRecord, iter_log_file, parse_access_line
 from log_ai.puller import PullError, pull_logs
@@ -301,15 +307,28 @@ def run_score_file(
     *,
     file_path: Path,
     limit: int | None = None,
+    tail: int | None = None,
+    date_str: str | None = None,
+    only_suspicious: bool = False,
+    tsv_path: Path | None = None,
+    lines_mode: bool = False,
+    color: bool = True,
     classifier: LogClassifier | None = None,
-) -> dict[str, Any]:
-    """Statelessly score a single local log file (plain, .gz, or .xz) for dry runs & debugging."""
+) -> tuple[str | None, dict[str, Any]]:
+    """Statelessly score a single local log file (plain, .gz, or .xz) for dry runs & debugging.
+
+    Returns `(rendered_lines_text, summary_dict)`. When `lines_mode` is True,
+    `rendered_lines_text` contains the compact one-line-per-request table.
+    """
     profile = load_site_profile(cfg.site_profile_path)
     clf = classifier if classifier is not None else load_classifier(cfg.model)
     tracker = RollingWindowTracker(window_seconds=cfg.state.window_seconds, profile=profile)
+    target_day = _resolve_date_arg(date_str) if date_str is not None else None
 
     records: list[ParsedAccessRecord] = []
     windows: list[WindowFeatures] = []
+    raw_lines: list[str] = []
+
     for bl in iter_log_file(file_path, require_newline=False):
         rec = parse_access_line(
             bl.raw,
@@ -317,33 +336,56 @@ def run_score_file(
             line_truncated=bl.line_truncated,
             original_line_bytes=bl.original_byte_len,
         )
+        win = tracker.observe(rec)
+        if target_day is not None and _day_from_ts(rec.timestamp) != target_day:
+            continue
         records.append(rec)
-        windows.append(tracker.observe(rec))
-        if limit is not None and len(records) >= limit:
+        windows.append(win)
+        raw_lines.append(bl.raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+        if tail is None and limit is not None and len(records) >= limit:
             break
 
+    if tail is not None and tail > 0 and len(records) > tail:
+        records = records[-tail:]
+        windows = windows[-tail:]
+        raw_lines = raw_lines[-tail:]
+    if limit is not None and len(records) > limit:
+        records = records[:limit]
+        windows = windows[:limit]
+        raw_lines = raw_lines[:limit]
+
     preds = clf.predict_records(records, windows, batch_size=cfg.model.batch_size)
-    counts = Counter(p.label for p in preds)
+    scored_rows = [
+        ScoredLineRow(record=rec, window=win, pred=pred, raw_line=raw)
+        for rec, win, pred, raw in zip(records, windows, preds, raw_lines, strict=True)
+    ]
+    if only_suspicious:
+        scored_rows = [r for r in scored_rows if r.pred.label != "benign"]
+
+    if tsv_path is not None:
+        write_review_tsv(tsv_path, scored_rows)
+
+    counts = Counter(r.pred.label for r in scored_rows)
     alerts: list[ImmediateAlertItem] = []
-    for idx, (rec, win, pred) in enumerate(zip(records, windows, preds, strict=True), start=1):
-        esc, reason = should_escalate_immediate(rec, pred, cfg.reporting, profile=profile)
+    for idx, row in enumerate(scored_rows, start=1):
+        esc, reason = should_escalate_immediate(row.record, row.pred, cfg.reporting, profile=profile)
         if esc:
             alerts.append(
                 build_immediate_alert(
                     alert_id=f"file-{idx:05d}",
-                    record=rec,
-                    window=win,
-                    pred=pred,
+                    record=row.record,
+                    window=row.window,
+                    pred=row.pred,
                     reason=reason,
                     rep_cfg=cfg.reporting,
                 )
             )
-    return {
+    summary: dict[str, Any] = {
         "schema_version": 1,
         "status": "ok",
         "backend": clf.backend_name,
         "file": str(file_path),
-        "lines_scored": len(records),
+        "lines_scored": len(scored_rows),
         "counts_by_label": dict(counts),
         "immediate_alert_count": len(alerts),
         "sample_immediate_alerts": [
@@ -358,6 +400,10 @@ def run_score_file(
             for a in alerts[:10]
         ],
     }
+    if tsv_path is not None:
+        summary["tsv_path"] = str(tsv_path)
+    rendered = format_scored_lines_text(scored_rows, color=color) if lines_mode else None
+    return rendered, summary
 
 
 def _resolve_reports_dir(
@@ -469,6 +515,43 @@ def main(argv: list[str] | None = None) -> int:
     p_sf.add_argument("--config", type=Path, required=True)
     p_sf.add_argument("--file", type=Path, required=True)
     p_sf.add_argument("--limit", type=int, default=None)
+    p_sf.add_argument("--tail", type=int, default=None, help="Score only the last N matching lines.")
+    p_sf.add_argument(
+        "--date",
+        type=str,
+        default=None,
+        help="Filter to a single UTC day (YYYY-MM-DD, today, or yesterday).",
+    )
+    p_sf.add_argument(
+        "--only-suspicious",
+        action="store_true",
+        help="Exclude benign lines from output and TSV export.",
+    )
+    p_sf.add_argument(
+        "--lines",
+        action="store_true",
+        help="Print a compact one-line-per-request table instead of JSON summary.",
+    )
+    p_sf.add_argument("--no-color", action="store_true", help="Disable ANSI colors in --lines mode.")
+    p_sf.add_argument(
+        "--tsv",
+        type=Path,
+        default=None,
+        help="Write scored lines to an editable TSV for skim-and-edit labeling.",
+    )
+
+    p_ic = sub.add_parser(
+        "import-corrections",
+        help="Import mislabeled rows (where label != pred) from an edited review TSV.",
+    )
+    p_ic.add_argument("--tsv", type=Path, required=True, help="Edited review TSV path.")
+    p_ic.add_argument(
+        "--out",
+        type=Path,
+        default=Path("data/human_corrections.jsonl"),
+        help="Output JSONL path (default: data/human_corrections.jsonl).",
+    )
+    p_ic.add_argument("--config", type=Path, default=None, help="Optional config.yaml for site_profile.")
 
     p_tr = sub.add_parser(
         "trends",
@@ -572,6 +655,16 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(out, indent=2))
             return 0 if delivery.failed == 0 else 1
 
+        if args.command == "import-corrections":
+            profile = load_site_profile(load_app_config(args.config).site_profile_path) if args.config else None
+            out = import_corrections_tsv(
+                tsv_path=args.tsv,
+                out_jsonl_path=args.out,
+                profile=profile,
+            )
+            print(json.dumps(out, indent=2))
+            return 0
+
         cfg = load_app_config(args.config)
         if args.command == "run":
             out = run_poll(cfg, no_pull=args.no_pull)
@@ -583,7 +676,22 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "digest":
             out = run_digest(cfg, date_str=args.date)
         elif args.command == "score-file":
-            out = run_score_file(cfg, file_path=args.file, limit=args.limit)
+            use_color = sys.stdout.isatty() and not args.no_color
+            rendered_lines, out = run_score_file(
+                cfg,
+                file_path=args.file,
+                limit=args.limit,
+                tail=args.tail,
+                date_str=args.date,
+                only_suspicious=args.only_suspicious,
+                tsv_path=args.tsv,
+                lines_mode=args.lines,
+                color=use_color,
+            )
+            if rendered_lines is not None:
+                if rendered_lines:
+                    print(rendered_lines)
+                return 0
         else:
             parser.print_help()
             return 2

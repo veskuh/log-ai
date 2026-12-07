@@ -45,6 +45,7 @@ id_rsa*
 logs_cache/
 reports/
 docs_local/
+scripts_local/
 *-trends.html
 
 # Site-specific configs & local privacy denylist (commit only *.example.yaml)

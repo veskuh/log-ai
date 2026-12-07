@@ -162,7 +162,8 @@ def test_score_file_and_cli_version(tmp_path: Path, capsys) -> None:
         '192.0.2.1 - - [20/Nov/2026:10:00:00 +0000] "GET /cgi-bin/.%2e/bin/sh HTTP/1.1" 400 150 "-" "curl"\n',
         encoding="utf-8",
     )
-    out = run_score_file(cfg, file_path=sample, classifier=_StubClassifier())
+    rendered, out = run_score_file(cfg, file_path=sample, classifier=_StubClassifier())
+    assert rendered is None
     assert out["lines_scored"] == 1
     assert out["immediate_alert_count"] == 1
 

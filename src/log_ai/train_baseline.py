@@ -22,6 +22,7 @@ from sklearn.pipeline import FeatureUnion, Pipeline
 
 from log_ai import IMMEDIATE_ALERT_CLASSES
 from log_ai.evaluate import evaluate_separated_suites, format_evaluation_markdown
+from log_ai.feedback import load_corrections_dataframe
 
 
 @dataclass(frozen=True)
@@ -173,9 +174,15 @@ def train_and_evaluate_baseline(
     max_char_features: int = 50_000,
     max_iter: int = 300,
     n_bootstrap: int = 200,
+    corrections_path: Path | None = None,
+    corrections_weight: int = 5,
 ) -> dict[str, Any]:
     """Train TF-IDF baseline, calibrate on val, save artifact, and evaluate separated suites."""
     train_df = pd.read_parquet(data_dir / "train.parquet")
+    if corrections_path is not None and corrections_path.is_file():
+        corr_df = load_corrections_dataframe(corrections_path, repeat=corrections_weight)
+        if len(corr_df) > 0:
+            train_df = pd.concat([train_df, corr_df], ignore_index=True)
     val_df = pd.read_parquet(data_dir / "val.parquet")
 
     pipe = build_baseline_pipeline(
@@ -238,9 +245,26 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Train and evaluate TF-IDF baseline.")
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--output-dir", type=Path, default=Path("models/baseline"))
+    parser.add_argument(
+        "--corrections",
+        type=Path,
+        default=None,
+        help="Optional human_corrections.jsonl to merge into training data.",
+    )
+    parser.add_argument(
+        "--corrections-weight",
+        type=int,
+        default=5,
+        help="Upsampling factor for human corrections (default: 5).",
+    )
     args = parser.parse_args(argv)
 
-    report = train_and_evaluate_baseline(data_dir=args.data_dir, output_dir=args.output_dir)
+    report = train_and_evaluate_baseline(
+        data_dir=args.data_dir,
+        output_dir=args.output_dir,
+        corrections_path=args.corrections,
+        corrections_weight=args.corrections_weight,
+    )
     print(format_evaluation_markdown(report))
     return 0
 

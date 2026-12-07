@@ -32,6 +32,7 @@ from transformers import (
 from log_ai import ATTACK_CLASSES
 from log_ai.evaluate import evaluate_separated_suites, format_evaluation_markdown
 from log_ai.features import FieldBudget, TokenizerLike, WindowFeatures, format_model_input
+from log_ai.feedback import load_corrections_dataframe
 from log_ai.parser import ParsedAccessRecord
 from log_ai.train_baseline import (
     ThresholdConfig,
@@ -54,6 +55,8 @@ class SLMTrainConfig:
     warmup_ratio: float = 0.1
     max_train_samples: int | None = 30_000
     synthetic_upsample: int = 3
+    corrections_path: Path | None = None
+    corrections_weight: int = 5
     seed: int = 42
     device: str = "auto"
     n_bootstrap: int = 200
@@ -297,6 +300,12 @@ def train_slm_model(
         synthetic_upsample=config.synthetic_upsample,
         seed=config.seed,
     )
+    if config.corrections_path is not None and config.corrections_path.is_file():
+        corr_df = load_corrections_dataframe(
+            config.corrections_path, repeat=config.corrections_weight
+        )
+        if len(corr_df) > 0:
+            train_df = pd.concat([train_df, corr_df], ignore_index=True)
     val_df = pd.read_parquet(config.data_dir / "val.parquet")
 
     train_texts = format_dataframe_texts(train_df, budget=budget, fast_tokenizer=fast_tok)
@@ -444,6 +453,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--learning-rate", type=float, default=5e-5)
     parser.add_argument("--max-train-samples", type=int, default=30_000)
     parser.add_argument("--synthetic-upsample", type=int, default=3)
+    parser.add_argument(
+        "--corrections",
+        type=Path,
+        default=None,
+        help="Optional human_corrections.jsonl to merge into training data.",
+    )
+    parser.add_argument(
+        "--corrections-weight",
+        type=int,
+        default=5,
+        help="Upsampling factor for human corrections (default: 5).",
+    )
     parser.add_argument("--device", type=str, default="auto")
     args = parser.parse_args(argv)
 
@@ -456,6 +477,8 @@ def main(argv: list[str] | None = None) -> int:
         learning_rate=args.learning_rate,
         max_train_samples=args.max_train_samples,
         synthetic_upsample=args.synthetic_upsample,
+        corrections_path=args.corrections,
+        corrections_weight=args.corrections_weight,
         device=args.device,
     )
     report = train_slm_model(cfg)
