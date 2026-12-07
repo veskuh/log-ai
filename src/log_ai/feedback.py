@@ -244,14 +244,26 @@ def load_corrections_dataframe(path: Path, *, repeat: int = 5) -> pd.DataFrame:
         txt = str(item.get("text", "")).strip()
         if lbl not in ATTACK_CLASSES or not txt:
             continue
-        rows.append(
-            {
-                "text": txt,
-                "label": lbl,
-                "source": "human_correction",
-                "attack_family": "human_correction",
-            }
-        )
+        entry: dict[str, Any] = {
+            "text": txt,
+            "label": lbl,
+            "source": "human_correction",
+            "attack_family": "human_correction",
+        }
+        for col in (
+            "status",
+            "method",
+            "path",
+            "query",
+            "user_agent",
+            "win_reqs",
+            "win_err_rate",
+            "win_auth_err",
+            "win_uniq_paths",
+        ):
+            if col in item and item[col] is not None:
+                entry[col] = item[col]
+        rows.append(entry)
 
     if not rows:
         return pd.DataFrame(columns=["text", "label", "source", "attack_family"])

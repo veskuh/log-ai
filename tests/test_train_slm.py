@@ -154,3 +154,112 @@ def test_train_slm_model_offline_saves_checkpoint_and_metadata(tmp_path: Path) -
     meta = json.loads((out_dir / "metadata.json").read_text(encoding="utf-8"))
     assert meta["label_names"] == list(ATTACK_CLASSES)
     assert "real_traffic_silver" in report["suites"]
+
+
+def test_train_slm_model_with_human_corrections_handles_nan_columns(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    out_dir = tmp_path / "models" / "slm_corr"
+    data_dir.mkdir(parents=True)
+
+    rows = [
+        {
+            "text": "METHOD=GET PATH=/blog/post QUERY=- UA=Mozilla",
+            "label": "benign",
+            "source": "real_silver",
+            "family": "benign:static",
+            "subsuite": "real",
+            "session_id": "",
+            "session_label": "",
+            "timestamp": 1.0,
+            "method": "GET",
+            "path": "/blog/post",
+            "query": "",
+            "proto": "HTTP/1.1",
+            "status": 200,
+            "bytes_sent": 1000,
+            "referrer_type": "none",
+            "user_agent": "Mozilla",
+            "parse_error": False,
+            "line_truncated": False,
+            "win_reqs": 1,
+            "win_err_rate": 0.0,
+            "win_auth_err": 0,
+            "win_uniq_paths": 1,
+        }
+        for _ in range(8)
+    ] + [
+        {
+            "text": "METHOD=GET PATH=/.env QUERY=- UA=curl",
+            "label": "secret_cms_probe",
+            "source": "real_silver",
+            "family": "probe:dotenv",
+            "subsuite": "real",
+            "session_id": "",
+            "session_label": "",
+            "timestamp": 2.0,
+            "method": "GET",
+            "path": "/.env",
+            "query": "",
+            "proto": "HTTP/1.1",
+            "status": 404,
+            "bytes_sent": 150,
+            "referrer_type": "none",
+            "user_agent": "curl",
+            "parse_error": False,
+            "line_truncated": False,
+            "win_reqs": 2,
+            "win_err_rate": 1.0,
+            "win_auth_err": 0,
+            "win_uniq_paths": 2,
+        }
+        for _ in range(8)
+    ]
+    df = pd.DataFrame(rows)
+    df.to_parquet(data_dir / "train.parquet", index=False)
+    df.to_parquet(data_dir / "val.parquet", index=False)
+
+    # Mix one text-only correction (produces NaN metadata cols after concat) and one rich correction
+    corr_path = data_dir / "human_corrections.jsonl"
+    corr_path.write_text(
+        json.dumps({"text": "METHOD=GET PATH=/custom QUERY=- UA=Mozilla", "label": "benign"})
+        + "\n"
+        + json.dumps(
+            {
+                "text": "METHOD=POST PATH=/cgi-bin/webapi QUERY=- UA=-",
+                "label": "path_traversal_rce",
+                "status": 404,
+                "method": "POST",
+                "path": "/cgi-bin/webapi",
+                "query": "",
+                "user_agent": "-",
+                "win_reqs": 1,
+                "win_err_rate": 1.0,
+                "win_auth_err": 0,
+                "win_uniq_paths": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    model, tok = _build_offline_tiny_model_and_tokenizer()
+    report = train_slm_model(
+        SLMTrainConfig(
+            data_dir=data_dir,
+            output_dir=out_dir,
+            model_name="offline-tiny-bert",
+            max_length=64,
+            batch_size=8,
+            eval_batch_size=8,
+            epochs=1,
+            max_train_samples=None,
+            corrections_path=corr_path,
+            corrections_weight=3,
+            device="cpu",
+            n_bootstrap=10,
+        ),
+        model=model,
+        tokenizer=tok,
+    )
+    assert (out_dir / "hf_checkpoint" / "config.json").is_file()
+    assert "thresholds" in report

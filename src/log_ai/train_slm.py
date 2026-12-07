@@ -72,6 +72,22 @@ def select_device(preferred: str = "auto") -> torch.device:
     return torch.device("cpu")
 
 
+def _safe_int(val: Any, default: int) -> int:
+    return default if val is None or pd.isna(val) else int(val)
+
+
+def _safe_float(val: Any, default: float) -> float:
+    return default if val is None or pd.isna(val) else float(val)
+
+
+def _safe_str(val: Any, default: str) -> str:
+    return default if val is None or pd.isna(val) else str(val)
+
+
+def _safe_bool(val: Any, default: bool) -> bool:
+    return default if val is None or pd.isna(val) else bool(val)
+
+
 def row_to_model_text(
     row: dict[str, Any],
     *,
@@ -79,34 +95,39 @@ def row_to_model_text(
     fast_tokenizer: TokenizerLike | None,
 ) -> str:
     """Re-format a dataset row with exact per-field token budgeting when raw columns exist."""
-    if "path" not in row or "method" not in row:
+    if (
+        pd.isna(row.get("path"))
+        or pd.isna(row.get("method"))
+        or pd.isna(row.get("status"))
+    ):
         return str(row["text"])
 
+    path_str = str(row["path"])
     rec = ParsedAccessRecord(
         ip="-",
         remote_user="-",
         timestamp=None,
         raw_timestamp="",
         method=str(row["method"]),
-        raw_target=str(row["path"]),
-        path=str(row["path"]),
-        query=str(row.get("query", "") or ""),
-        proto=str(row.get("proto", "") or ""),
-        status=int(row.get("status", 0)),
-        bytes_sent=int(row.get("bytes_sent", 0)),
+        raw_target=path_str,
+        path=path_str,
+        query=_safe_str(row.get("query"), ""),
+        proto=_safe_str(row.get("proto"), ""),
+        status=_safe_int(row.get("status"), 0),
+        bytes_sent=_safe_int(row.get("bytes_sent"), 0),
         referrer="-",
-        referrer_type=str(row.get("referrer_type", "none") or "none"),
-        user_agent=str(row.get("user_agent", "-") or "-"),
+        referrer_type=_safe_str(row.get("referrer_type"), "none") or "none",
+        user_agent=_safe_str(row.get("user_agent"), "-") or "-",
         raw_request="",
-        parse_error=bool(row.get("parse_error", False)),
+        parse_error=_safe_bool(row.get("parse_error"), False),
         is_malformed_request=False,
-        line_truncated=bool(row.get("line_truncated", False)),
+        line_truncated=_safe_bool(row.get("line_truncated"), False),
     )
     win = WindowFeatures(
-        reqs=int(row.get("win_reqs", 1)),
-        err_rate=float(row.get("win_err_rate", 0.0)),
-        auth_err=int(row.get("win_auth_err", 0)),
-        uniq_paths=int(row.get("win_uniq_paths", 1)),
+        reqs=_safe_int(row.get("win_reqs"), 1),
+        err_rate=_safe_float(row.get("win_err_rate"), 0.0),
+        auth_err=_safe_int(row.get("win_auth_err"), 0),
+        uniq_paths=_safe_int(row.get("win_uniq_paths"), 1),
     )
     return format_model_input(rec, win, budget=budget, tokenizer=fast_tokenizer)
 
