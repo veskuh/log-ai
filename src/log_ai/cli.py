@@ -29,8 +29,10 @@ from log_ai.config import AppConfig, load_app_config
 from log_ai.features import RollingWindowTracker, WindowFeatures
 from log_ai.feedback import (
     ScoredLineRow,
+    dedupe_scored_rows,
     format_scored_lines_text,
     import_corrections_tsv,
+    sort_scored_rows_uncertain,
     write_review_tsv,
 )
 from log_ai.notifier import send_telegram_alerts
@@ -310,6 +312,8 @@ def run_score_file(
     tail: int | None = None,
     date_str: str | None = None,
     only_suspicious: bool = False,
+    dedupe: bool = False,
+    sort_uncertain: bool = False,
     tsv_path: Path | None = None,
     lines_mode: bool = False,
     color: bool = True,
@@ -361,6 +365,10 @@ def run_score_file(
     ]
     if only_suspicious:
         scored_rows = [r for r in scored_rows if r.pred.label != "benign"]
+    if dedupe:
+        scored_rows = dedupe_scored_rows(scored_rows)
+    if sort_uncertain:
+        scored_rows = sort_scored_rows_uncertain(scored_rows)
 
     if tsv_path is not None:
         write_review_tsv(tsv_path, scored_rows)
@@ -528,6 +536,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Exclude benign lines from output and TSV export.",
     )
     p_sf.add_argument(
+        "--dedupe",
+        action="store_true",
+        help="Collapse identical (pred, status, method, target) rows with a count column.",
+    )
+    p_sf.add_argument(
+        "--sort-uncertain",
+        action="store_true",
+        help="Sort suspicious and low-confidence/error benign rows to the top.",
+    )
+    p_sf.add_argument(
         "--lines",
         action="store_true",
         help="Print a compact one-line-per-request table instead of JSON summary.",
@@ -684,6 +702,8 @@ def main(argv: list[str] | None = None) -> int:
                 tail=args.tail,
                 date_str=args.date,
                 only_suspicious=args.only_suspicious,
+                dedupe=args.dedupe,
+                sort_uncertain=args.sort_uncertain,
                 tsv_path=args.tsv,
                 lines_mode=args.lines,
                 color=use_color,

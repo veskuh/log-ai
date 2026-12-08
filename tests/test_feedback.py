@@ -125,3 +125,42 @@ def test_cli_import_corrections_subcommand(tmp_path: Path, capsys: pytest.Captur
     payload = json.loads(capsys.readouterr().out)
     assert payload["imported"] == 1
     assert payload["total_corrections"] == 1
+
+
+def test_score_file_dedupe_and_sort_uncertain(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path)
+    sample = tmp_path / "access.log"
+    sample.write_text(
+        '192.0.2.1 - - [06/Dec/2026:10:00:00 +0000] "GET /blog/post HTTP/1.1" 200 100 "-" "Mozilla/5.0"\n'
+        '192.0.2.2 - - [06/Dec/2026:10:00:01 +0000] "GET /blog/post HTTP/1.1" 200 100 "-" "Mozilla/5.0"\n'
+        '192.0.2.3 - - [06/Dec/2026:10:00:02 +0000] "GET /missing HTTP/1.1" 404 100 "-" "Mozilla/5.0"\n'
+        '198.51.100.5 - - [06/Dec/2026:10:01:00 +0000] "GET /.env HTTP/1.1" 404 150 "-" "curl/8.0"\n'
+        '203.0.113.9 - - [06/Dec/2026:10:02:00 +0000] "POST /cgi-bin/webapi HTTP/1.1" 404 150 "-" "-"\n',
+        encoding="utf-8",
+    )
+
+    tsv_path = tmp_path / "review.tsv"
+    rendered, summary = run_score_file(
+        cfg,
+        file_path=sample,
+        dedupe=True,
+        sort_uncertain=True,
+        tsv_path=tsv_path,
+        lines_mode=True,
+        color=False,
+        classifier=_StubClassifier(),
+    )
+    assert rendered is not None
+    assert summary["lines_scored"] == 4
+    rows = list(csv.DictReader(tsv_path.open(encoding="utf-8"), delimiter="\t"))
+    # Order: immediate alert -> digest suspicious -> 404 benign -> 200 high-conf benign (count=2)
+    assert [r["pred"] for r in rows] == [
+        "path_traversal_rce",
+        "secret_cms_probe",
+        "benign",
+        "benign",
+    ]
+    assert rows[2]["target"] == "/missing"
+    assert rows[3]["target"] == "/blog/post"
+    assert rows[3]["count"] == "2"
+    assert "x2" in rendered

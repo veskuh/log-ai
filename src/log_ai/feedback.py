@@ -32,6 +32,7 @@ TSV_COLUMNS: tuple[str, ...] = (
     "label",
     "pred",
     "conf",
+    "count",
     "status",
     "method",
     "target",
@@ -55,6 +56,48 @@ class ScoredLineRow:
     window: WindowFeatures
     pred: Prediction
     raw_line: str
+    count: int = 1
+
+
+def dedupe_scored_rows(rows: list[ScoredLineRow]) -> list[ScoredLineRow]:
+    """Collapse identical (pred, status, method, target) rows, keeping the lowest-confidence sample."""
+    grouped: dict[tuple[str, int, str, str], tuple[ScoredLineRow, int]] = {}
+    for row in rows:
+        key = (row.pred.label, row.record.status, row.record.method, _target_string(row.record))
+        if key not in grouped:
+            grouped[key] = (row, row.count)
+        else:
+            rep, total = grouped[key]
+            best = row if row.pred.confidence < rep.pred.confidence else rep
+            grouped[key] = (best, total + row.count)
+    return [
+        ScoredLineRow(
+            record=rep.record,
+            window=rep.window,
+            pred=rep.pred,
+            raw_line=rep.raw_line,
+            count=total,
+        )
+        for rep, total in grouped.values()
+    ]
+
+
+def sort_scored_rows_uncertain(rows: list[ScoredLineRow]) -> list[ScoredLineRow]:
+    """Sort suspicious and uncertain/error-benign rows first, high-confidence benign last."""
+
+    def _sort_key(row: ScoredLineRow) -> tuple[int, float, int]:
+        lbl = row.pred.label
+        if lbl in IMMEDIATE_ALERT_CLASSES:
+            bucket = 0
+        elif lbl != "benign":
+            bucket = 1
+        elif row.record.status >= 400 or row.pred.confidence < 0.90:
+            bucket = 2
+        else:
+            bucket = 3
+        return (bucket, row.pred.confidence, -row.count)
+
+    return sorted(rows, key=_sort_key)
 
 
 def _clean_tsv_cell(text: str) -> str:
@@ -75,10 +118,12 @@ def format_scored_lines_text(
     max_ua_chars: int = 50,
 ) -> str:
     """Render a compact, scannable one-line-per-request terminal table."""
+    show_counts = any(r.count > 1 for r in rows)
     lines: list[str] = []
     for row in rows:
         lbl = row.pred.label
         conf = f"{row.pred.confidence:.2f}"
+        cnt_col = f" x{row.count:<3}" if show_counts else ""
         target = _target_string(row.record)
         if len(target) > max_target_chars:
             target = target[: max_target_chars - 3] + "..."
@@ -96,7 +141,7 @@ def format_scored_lines_text(
                 lbl_col = f"{_ANSI_YELLOW}{lbl_col}{_ANSI_RESET}"
 
         lines.append(
-            f"{lbl_col} {conf} | {row.record.status:>3} | {row.record.method:<4} {target}  [{ua}]"
+            f"{lbl_col} {conf}{cnt_col} | {row.record.status:>3} | {row.record.method:<4} {target}  [{ua}]"
         )
     return "\n".join(lines)
 
@@ -113,6 +158,7 @@ def write_review_tsv(path: Path, rows: list[ScoredLineRow]) -> Path:
                     row.pred.label,
                     row.pred.label,
                     f"{row.pred.confidence:.4f}",
+                    row.count,
                     row.record.status,
                     _clean_tsv_cell(row.record.method),
                     _clean_tsv_cell(_target_string(row.record)),
