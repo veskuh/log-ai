@@ -18,7 +18,7 @@ These anonymized Ansible reference playbooks configure:
    docker exec hermes-agent sh -c 'which ssh rsync python3 && python3 --version'
    ```
    * If `ssh`, `rsync`, and Python ≥ 3.11 are available inside the container, Hermes can invoke `/opt/hermes/data/log-ai/.venv/bin/log-ai` directly via [../hermes-skill/SKILL.md](../hermes-skill/SKILL.md).
-   * If the container lacks `ssh`/`rsync` or glibc compatibility for `onnxruntime`, set `enable_host_systemd_timer: true` in `inference_vps_setup.yml` so the host runs the short-lived pull+score job under UID/GID `10000:10000` with strict cgroup caps (`MemoryHigh=350M`, `MemoryMax=512M`, `CPUQuota=100%`) and writes the alert JSON + Markdown digests into `/opt/hermes/data/` for Hermes to relay.
+   * If the container lacks `ssh`/`rsync` or glibc compatibility for `onnxruntime`, set `enable_host_systemd_timer: true` in `inference_vps_setup.yml` so the host runs the short-lived pull+score job under UID/GID `10000:10000` with strict cgroup caps (`MemoryHigh=350M`, `MemoryMax=512M`, `CPUQuota=100%`) and writes the alert JSON + Markdown digests into `/opt/hermes/data/` for Hermes to relay. (To deliver immediate alerts directly to Telegram from the host `systemd` unit without Hermes relay, pass `--notify-telegram` and provide `LOG_AI_TELEGRAM_BOT_TOKEN` + `LOG_AI_TELEGRAM_CHAT_ID` via a `chmod 600` `EnvironmentFile=`.)
 3. **Copy private local configs and model artifacts** from `dev-workstation` to `inference-vps` (never via git or Syncthing):
    ```bash
    rsync -avz config.yaml site_profile.yaml inference-vps:/opt/hermes/data/log-ai/

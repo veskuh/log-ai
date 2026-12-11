@@ -10,9 +10,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
-
-from log_ai.evaluate import evaluate_separated_suites, format_evaluation_markdown
 from log_ai.features import RollingWindowTracker, format_model_input
 from log_ai.infer import OnnxLogClassifier
 from log_ai.parser import MAX_LINE_BYTES, parse_access_line
@@ -92,6 +89,9 @@ def evaluate_onnx_bundle(
     n_bootstrap: int = 200,
 ) -> dict[str, Any]:
     """Run separated suite evaluation + runtime gates on an exported INT8 ONNX bundle."""
+    import pandas as pd
+
+    from log_ai.evaluate import evaluate_separated_suites, format_evaluation_markdown
     from log_ai.train_slm import format_dataframe_texts
 
     clf = OnnxLogClassifier(bundle_dir, onnx_threads=onnx_threads)
@@ -172,6 +172,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(res, indent=2))
         return 0
+
+    from log_ai.evaluate import format_evaluation_markdown
 
     report = evaluate_onnx_bundle(
         bundle_dir=args.bundle_dir,

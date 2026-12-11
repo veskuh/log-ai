@@ -109,7 +109,7 @@ We will benchmark two encoder backbones against a classical ML baseline on ident
 Each log line is parsed into explicit fields (`PATH` split from `QUERY`, plus `UA`, `METHOD`, `PROTO`, `STATUS`, `BYTES`, `REF`) and enriched with a lightweight rolling IP-window header and length/truncation metadata while stripping raw IP addresses and dates from the model input:
 
 ```text
-[WIN reqs=18/60s err_rate=0.94 auth_err=0 uniq_paths=16] [META path_len=31 query_len=0 ua_len=10 trunc=0] METHOD=GET PROTO=HTTP/1.1 STATUS=400 BYTES=150 REF=none PATH=/cgi-bin/.%2e/.%2e/bin/sh QUERY=- UA=curl/8.5.0
+[WIN reqs=18/60s err_rate=0.94 auth_err=0 uniq_paths=16] [META path_len=31 query_len=0 ua_len=10 trunc=0 mid_sig=0] METHOD=GET PROTO=HTTP/1.1 STATUS=400 BYTES=150 REF=none PATH=/cgi-bin/.%2e/.%2e/bin/sh QUERY=- UA=curl/8.5.0
 ```
 
 * **Normalized / bucketed**: Referrer mapped to `self` (matching configured `site_domains`, e.g., `example.com`), `external`, or `none`; binary/non-ASCII sequences preserved in `\xNN` form (strong signal for `protocol_abuse`); `auth_err` tracks `401`/`403` and auth-endpoint failures in the rolling IP window.
@@ -180,7 +180,7 @@ Nginx request paths, query strings, User-Agents, and referrers are **100% attack
   2. **Control-Character & Bidi Stripping**: Replace ASCII control bytes (`0x00–0x1F`, `0x7F`), ANSI escape codes, and Unicode bidirectional override characters (e.g., U+202E RLO) with explicit `\xNN` / `\uNNNN` escapes.
   3. **Strict Length Caps**: Cap untrusted display fields (`path` ≤ 160 chars, `user_agent` ≤ 120 chars, `referrer` ≤ 120 chars) with an explicit `...[truncated]` suffix.
   4. **Output Escaping, Delimiting & Link Safety**: Escape Markdown / Telegram formatting metacharacters, neutralize backticks before wrapping untrusted snippets inside fenced code blocks or inline code spans, defang URLs (`hxxp://` or code-fenced), and **disable Telegram link previews** (`disable_web_page_preview` / equivalent) so attacker URLs cannot spoof previews or trigger outbound fetches.
-  5. **Strict JSON Schema (Tooling Output)**: Structured JSON outputs enforce a fixed schema that separates trusted machine metadata (`alert_id`, `severity`, `label`, `confidence`, `status`, `window_reqs`) from clearly delimited, pre-sanitized untrusted data fields (`untrusted_sample_path`, `untrusted_ua`), accompanied by a pre-rendered `telegram_message` string. Log content is never concatenated into Hermes prompts or system/user instructions.
+  5. **Strict JSON Schema (Tooling Output)**: Structured JSON outputs enforce a fixed schema that separates trusted machine metadata (`alert_id`, `label`, `reason`, `confidence`, `status`, `window_reqs`) from clearly delimited, pre-sanitized untrusted data fields (`untrusted_sample_path`, `untrusted_ua`), accompanied by pre-rendered `telegram_messages` entries (`{"alert_id", "disable_web_page_preview": true, "text"}`). Log content is never concatenated into Hermes prompts or system/user instructions.
 
 #### CLI Subcommands for Hermes Scheduled Cron Skills
 1. **Periodic Poll (every 10–15 minutes)**: `log-ai run --config /opt/hermes/data/log-ai/config.yaml`
@@ -191,8 +191,9 @@ Nginx request paths, query strings, User-Agents, and referrers are **100% attack
    * **Hermes behavior**:
      * If `has_immediate_alerts` is `false` → silent no-op (no Telegram message).
      * If `has_immediate_alerts` is `true` → relays each pre-rendered, escaped `telegram_messages` entry verbatim to Telegram with link previews disabled (no LLM re-interpretation of attacker fields).
+   * Alternatively, passing `--notify-telegram` delivers `telegram_messages` directly via the Telegram Bot API (`notifier.py`, stdlib `urllib.request`, link previews disabled) using `LOG_AI_TELEGRAM_BOT_TOKEN` and `LOG_AI_TELEGRAM_CHAT_ID` — useful for standalone cron or host `systemd` timer execution.
 
-2. **Daily Digest (e.g., 08:00 local time)**: `log-ai digest --date yesterday`
+2. **Daily Digest (e.g., 08:00 local time)**: `log-ai digest --config /opt/hermes/data/log-ai/config.yaml --date yesterday`
    * Finalizes the sanitized `/opt/hermes/data/workspace/log-ai/reports/YYYY-MM-DD.md` (automatically synced to `dev-workstation` via Syncthing).
    * Emits a deterministic plain-text/Markdown executive summary (totals, benign vs. suspicious counts, top attacking IPs, category breakdown, count of immediate alerts — containing only aggregate counts/IPs, no raw attacker strings) for optional daily Telegram posting.
 
@@ -217,24 +218,34 @@ Because this repository is intended for **public GitHub**, all tracked files fol
 log-ai/
 ├── AGENTS.md                       # Persistent agent instructions & public-repo privacy rules
 ├── PLAN.md                         # This project plan
-├── pyproject.toml                  # Python project & dependencies (uv)
+├── pyproject.toml                  # Python project & dependencies (minimal runtime + [tfidf]/[train]/[dev] extras)
 ├── .gitignore                      # Excludes nginx/, data/, models/, *.db, local configs & secrets
 ├── nginx/                          # Local historical log samples (gitignored)
 ├── data/                           # Parsed splits, gold audit files & synthetic payloads (gitignored)
 ├── models/                         # Trained checkpoints & exported INT8 ONNX bundles (gitignored)
 ├── src/
 │   └── log_ai/
+│       ├── config.py               # Runtime YAML configuration schema & loader
+│       ├── site_profile.py         # Site-specific benign route & domain profile loader
 │       ├── parser.py               # Defensive Nginx access/error log parser & normalizer
 │       ├── features.py             # Rolling IP-window builder & field-aware token-budgeted formatter
-│       ├── labeling.py             # Weak supervision, attack-family grouping & session synthesizer
+│       ├── labeling.py             # Weak supervision & attack-family/template grouping
+│       ├── synthesis.py            # Single-request, adversarial-padding & multi-line session synthesizer
+│       ├── dataset.py              # Chronological split builder & Gold audit candidate exporter
+│       ├── gold_review.py          # Interactive grouped-template CLI (`log-ai-gold-review`)
 │       ├── train_baseline.py       # TF-IDF + LogisticRegression / LightGBM benchmark
-│       ├── train_slm.py            # Encoder SLM fine-tuning & INT8 ONNX export
-│       ├── evaluate.py             # Separated Gold/Silver/Synthetic eval with CIs & RAM/CPU benchmark
+│       ├── train_slm.py            # Encoder SLM fine-tuning & threshold calibration
+│       ├── export_onnx.py          # HF checkpoint to quantized INT8 ONNX bundle exporter
+│       ├── evaluate.py             # Separated Gold/Silver/Synthetic evaluation with 95% CIs
+│       ├── benchmark.py            # INT8 ONNX suite evaluation & CPU latency/RSS memory gate runner
 │       ├── infer.py                # Lightweight INT8 ONNX runtime inference engine
+│       ├── classifier.py           # Decoupled inference backend factory (`onnx` / `tfidf`)
 │       ├── state.py                # SQLite cursor (logrotate-safe), IP windows & alert cooldowns
 │       ├── puller.py               # Restricted SSH/rsync incremental log fetcher
 │       ├── reporter.py             # Sanitizer, redactor, deterministic Telegram & Markdown templates
+│       ├── notifier.py             # Stdlib Telegram Bot API notifier (`--notify-telegram`)
 │       ├── trends.py               # Daily Markdown digest parser & offline HTML/JSON/CSV trends visualizer
+│       ├── privacy.py              # Public-GitHub anonymization & `.privacy-denylist` scanner (`log-ai-privacy-check`)
 │       └── cli.py                  # Entrypoint (`log-ai run`, `log-ai digest`, `log-ai score-file`, `log-ai trends`)
 ├── tests/                          # Unit & integration tests (RFC 5737 IPs & example.com only)
 └── deploy/
